@@ -1445,19 +1445,31 @@
     },
 
     async requestRoom(code, timeoutMs = 1400) {
+      const cleanCode = String(code || '').trim().toUpperCase();
       this.connect(false);
-      this.send({ type: 'room_get', code });
+      // Kiểm tra ngay trên Firebase Relay để 2 máy ở xa tìm thấy phòng tức thì
+      const fbRes = await SocialSystem._req(`/wss_relay/rooms/${cleanCode}`, 'GET');
+      if (fbRes && fbRes.ok && fbRes.data && fbRes.data.code) {
+        this.pendingRooms[cleanCode] = fbRes.data;
+        return { ok: true, room: fbRes.data, error: null };
+      }
+      if (this.pendingRooms[cleanCode]) {
+        return { ok: true, room: this.pendingRooms[cleanCode], error: null };
+      }
+      this.send({ type: 'room_get', code: cleanCode });
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
-        if (this.pendingRooms[code]) return { ok: true, room: this.pendingRooms[code] };
+        if (this.pendingRooms[cleanCode]) {
+          return { ok: true, room: this.pendingRooms[cleanCode], error: null };
+        }
         await new Promise(r => setTimeout(r, 120));
       }
-      const r = await SocialSystem._req(`/wss_relay/rooms/${code}`, 'GET');
-      if (r.ok && r.data && r.data.code) {
-        this.pendingRooms[code] = r.data;
-        return { ok: true, room: r.data };
+      const fbRetry = await SocialSystem._req(`/wss_relay/rooms/${cleanCode}`, 'GET');
+      if (fbRetry && fbRetry.ok && fbRetry.data && fbRetry.data.code) {
+        this.pendingRooms[cleanCode] = fbRetry.data;
+        return { ok: true, room: fbRetry.data, error: null };
       }
-      return { ok: false, room: null };
+      return { ok: false, room: null, error: fbRetry?.error || fbRes?.error || null };
     }
   };
   const SafeStorage = (() => {
@@ -10719,11 +10731,14 @@
       };
       WSSClient.pendingRooms[this.roomCode] = roomData;
       WSSClient.connect(false);
+      // Luôn lưu phòng lên Firebase Relay ngay để máy khác nhập mã tìm thấy được
+      const fbCreate = await SocialSystem._req(`/wss_relay/rooms/${this.roomCode}`, 'PUT', roomData);
       const sent = WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
-      if (!sent && WSSClient.status !== 'connected') {
-        this._lastError = 'Chưa kết nối được Relay WSS để tạo phòng PvP!';
+      if (!fbCreate.ok && WSSClient.status !== 'connected' && !sent) {
+        this._lastError = CloudDB.formatError(fbCreate.error || 'NETWORK_ERROR');
         this.status = 'idle';
         renderOnlineModal();
+        return;
       }
       this.startPolling();
     },
@@ -10744,13 +10759,15 @@
 
       let room = null;
       WSSClient.connect(false);
-      const wssRes = await WSSClient.requestRoom(code, 1200);
+      const wssRes = await WSSClient.requestRoom(code, 1800);
       if (wssRes.ok && wssRes.room && wssRes.room.code) {
         room = wssRes.room;
       }
 
       if (!room || !room.code) {
-        this._lastError = `Không tìm thấy phòng "${code}"! Kiểm tra lại mã hoặc kết nối mạng.`;
+        this._lastError = wssRes.error
+          ? `Lỗi kết nối phòng "${code}": ${CloudDB.formatError(wssRes.error)}`
+          : `Không tìm thấy phòng "${code}"! Kiểm tra lại mã hoặc chờ chủ phòng tạo xong.`;
         this.status = 'idle';
         renderOnlineModal();
         return;
@@ -10769,6 +10786,9 @@
       const guestPayload = {
         name: this.getPlayerName(), heroId: this.myHeroId, ready: false, deck: getActiveDeckCards(this.myHeroId)
       };
+      const updatedRoom = { ...room, guest: guestPayload };
+      WSSClient.pendingRooms[code] = updatedRoom;
+      await SocialSystem._req(`/wss_relay/rooms/${code}`, 'PUT', updatedRoom);
       WSSClient.send({ type: 'room_join', code, guest: guestPayload }, true);
       renderOnlineModal();
       this.startPolling();
