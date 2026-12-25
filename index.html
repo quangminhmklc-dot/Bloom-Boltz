@@ -1189,13 +1189,74 @@
     url: WSS_URL,
     ws: null,
     status: 'disconnected', // disconnected | connecting | connected
+    relayMode: 'wss', // 'wss' | 'firebase_relay'
     clientId: 'c_' + Math.random().toString(36).slice(2, 9),
     reconnectTimer: null,
+    heartbeatTimer: null,
+    relayTimer: null,
+    relayRooms: {},
+    relayLastMsgTs: 0,
     reconnectDelay: 1200,
     listeners: {},
     pendingRooms: {},
     outbox: [],
     lastRoomState: null,
+
+    getUrl() {
+      const saved = SafeStorage.get('bloom_bolt_wss_url');
+      return String((window.BB_WSS_URL || saved || this.url || '')).trim();
+    },
+
+    setUrl(nextUrl) {
+      const clean = String(nextUrl || '').trim();
+      if (!/^wss?:\/\//i.test(clean)) return false;
+      this.url = clean;
+      window.BB_WSS_URL = clean;
+      SafeStorage.set('bloom_bolt_wss_url', clean);
+      this.reconnectDelay = 1200;
+      this.relayMode = 'wss';
+      if (this.ws) {
+        try { this.ws.close(); } catch (_) {}
+        this.ws = null;
+      }
+      this.connect(true);
+      return true;
+    },
+
+    enableFirebaseRelayFallback() {
+      if (this.status === 'connected') return;
+      this.relayMode = 'firebase_relay';
+      this.emit('status', 'fallback');
+      if (this.relayTimer) return;
+      this.relayTimer = setInterval(() => this.pollFirebaseRelay(), 1400);
+      this.pollFirebaseRelay();
+    },
+
+    async pollFirebaseRelay() {
+      if (this.status === 'connected' || document.hidden) return;
+      const activeCode = (typeof OnlinePvP !== 'undefined' && OnlinePvP.roomCode) ? OnlinePvP.roomCode : '';
+      const paths = [SocialSystem._req('/wss_relay/signals', 'GET')];
+      if (activeCode) paths.push(SocialSystem._req(`/wss_relay/rooms/${activeCode}`, 'GET'));
+      const [sigRes, roomRes] = await Promise.all(paths);
+
+      if (roomRes && roomRes.ok && roomRes.data && roomRes.data.code) {
+        this.handleMessage({ type: 'room_snapshot', room: roomRes.data });
+      }
+      if (sigRes && sigRes.ok && sigRes.data && typeof sigRes.data === 'object') {
+        const items = Object.values(sigRes.data)
+          .filter(x => x && x.ts && x.ts > this.relayLastMsgTs)
+          .sort((a, b) => a.ts - b.ts);
+        for (const pkt of items) {
+          this.relayLastMsgTs = Math.max(this.relayLastMsgTs, pkt.ts);
+          if (pkt.senderId === this.clientId) continue;
+          if (pkt.type === 'pvp_msg' && activeCode && pkt.roomCode === activeCode) {
+            this.handleMessage(pkt);
+          } else if (pkt.type === 'invite' || pkt.type === 'admin_broadcast' || pkt.type === 'admin_cmd') {
+            this.handleMessage(pkt);
+          }
+        }
+      }
+    },
 
     on(event, fn) {
       if (!this.listeners[event]) this.listeners[event] = new Set();
@@ -1213,21 +1274,27 @@
     },
 
     connect(force = false) {
-      if (typeof WebSocket === 'undefined') return;
+      const targetUrl = this.getUrl();
+      if (typeof WebSocket === 'undefined' || !targetUrl) {
+        this.enableFirebaseRelayFallback();
+        return;
+      }
       if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) && !force) {
         return;
       }
       if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
       this.status = 'connecting';
+      this.emit('status', this.status);
       try {
         const profile = (typeof SocialSystem !== 'undefined' && SAVE) ? SocialSystem.myPublicProfile() : { uid: '000000', name: CURRENT_USER || 'Khách' };
-        const sep = this.url.includes('?') ? '&' : '?';
-        const sock = new WebSocket(`${this.url}${sep}uid=${encodeURIComponent(profile.uid)}&user=${encodeURIComponent(CURRENT_USER || 'guest')}&admin=${AdminSystem.isAdmin() ? '1' : '0'}`);
+        const sep = targetUrl.includes('?') ? '&' : '?';
+        const sock = new WebSocket(`${targetUrl}${sep}uid=${encodeURIComponent(profile.uid)}&user=${encodeURIComponent(CURRENT_USER || 'guest')}&admin=${AdminSystem.isAdmin() ? '1' : '0'}`);
         this.ws = sock;
 
         sock.onopen = () => {
           if (this.ws !== sock) return;
           this.status = 'connected';
+          this.relayMode = 'wss';
           this.reconnectDelay = 1200;
           this.sendRaw({
             type: 'hello',
@@ -1240,6 +1307,12 @@
             const pkt = this.outbox.shift();
             this.sendRaw(pkt);
           }
+          if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = setInterval(() => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+              this.sendRaw({ type: 'ping' });
+            }
+          }, 25000);
           this.emit('status', this.status);
         };
 
@@ -1247,7 +1320,7 @@
           if (this.ws !== sock) return;
           try {
             const msg = JSON.parse(String(ev.data || '{}'));
-            if (!msg || !msg.type) return;
+            if (!msg || !msg.type || msg.type === 'pong') return;
             this.handleMessage(msg);
           } catch (_) {}
         };
@@ -1256,17 +1329,22 @@
           if (this.ws !== sock) return;
           this.status = 'disconnected';
           this.emit('status', this.status);
+          this.enableFirebaseRelayFallback();
         };
 
         sock.onclose = () => {
           if (this.ws !== sock) return;
+          if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
           this.status = 'disconnected';
           this.ws = null;
           this.emit('status', this.status);
+          this.enableFirebaseRelayFallback();
           this.scheduleReconnect();
         };
       } catch (_) {
         this.status = 'disconnected';
+        this.emit('status', this.status);
+        this.enableFirebaseRelayFallback();
         this.scheduleReconnect();
       }
     },
@@ -1290,12 +1368,57 @@
     },
 
     send(payload, queueIfOffline = false) {
-      const ok = this.sendRaw(payload);
+      const pkt = { ...payload, senderId: this.clientId, ts: Date.now() };
+      const ok = this.sendRaw(pkt);
       if (!ok) {
-        if (queueIfOffline) this.outbox.push(payload);
+        if (queueIfOffline) this.outbox.push(pkt);
+        this.enableFirebaseRelayFallback();
+        this.sendViaFirebaseRelay(pkt);
         this.connect(false);
       }
-      return ok;
+      return true;
+    },
+
+    async sendViaFirebaseRelay(pkt) {
+      if (!pkt || !pkt.type) return;
+      if (pkt.type === 'room_create' && pkt.code && pkt.room) {
+        this.pendingRooms[pkt.code] = pkt.room;
+        await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', pkt.room);
+      } else if (pkt.type === 'room_get' && pkt.code) {
+        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
+        if (r.ok && r.data && r.data.code) this.handleMessage({ type: 'room_snapshot', room: r.data });
+      } else if (pkt.type === 'room_join' && pkt.code) {
+        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
+        if (r.ok && r.data && r.data.code) {
+          const next = { ...r.data, guest: pkt.guest || null };
+          this.pendingRooms[pkt.code] = next;
+          await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', next);
+          this.handleMessage({ type: 'room_snapshot', room: next });
+        }
+      } else if (pkt.type === 'room_state' && pkt.code) {
+        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
+        if (r.ok && r.data && r.data.code) {
+          const next = { ...r.data };
+          if (pkt.role === 'host') next.host = pkt.state;
+          else if (pkt.role === 'guest') next.guest = pkt.state;
+          this.pendingRooms[pkt.code] = next;
+          await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', next);
+          this.handleMessage({ type: 'room_snapshot', room: next });
+        }
+      } else if (pkt.type === 'room_start' && pkt.code) {
+        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
+        if (r.ok && r.data && r.data.code) {
+          const next = { ...r.data, started: pkt.started || null };
+          this.pendingRooms[pkt.code] = next;
+          await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', next);
+          this.handleMessage({ type: 'room_snapshot', room: next });
+        }
+      } else if (pkt.type === 'room_leave' && pkt.code) {
+        await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'DELETE');
+      } else if (['pvp_msg', 'invite', 'admin_broadcast', 'admin_cmd'].includes(pkt.type)) {
+        const id = `s_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await SocialSystem._req(`/wss_relay/signals/${id}`, 'PUT', pkt);
+      }
     },
 
     handleMessage(msg) {
@@ -1328,6 +1451,11 @@
       while (Date.now() - start < timeoutMs) {
         if (this.pendingRooms[code]) return { ok: true, room: this.pendingRooms[code] };
         await new Promise(r => setTimeout(r, 120));
+      }
+      const r = await SocialSystem._req(`/wss_relay/rooms/${code}`, 'GET');
+      if (r.ok && r.data && r.data.code) {
+        this.pendingRooms[code] = r.data;
+        return { ok: true, room: r.data };
       }
       return { ok: false, room: null };
     }
@@ -3840,18 +3968,15 @@
       const clean = String(msg || '').trim().slice(0, 180);
       if (!clean) return { ok: false };
       const payload = { text: clean, by: '👑 ADMIN', ts: Date.now() };
-      // Phát thông báo thời gian thực qua WSS; lưu bản ghi mới nhất vào Firebase
-      WSSClient.send({ type: 'admin_broadcast', ...payload }, true);
-      const r = await SocialSystem._req('/admin/broadcast', 'PUT', payload);
-      return { ok: !!(r.ok || WSSClient.status === 'connected') };
+      // Phát thông báo thời gian thực qua WSS (không ghi Firebase cho quyền Admin)
+      const sent = WSSClient.send({ type: 'admin_broadcast', ...payload }, true);
+      return { ok: !!(sent || WSSClient.status === 'connected') };
     },
 
     async loadAllPlayers() {
-      const [accRes, flRes] = await Promise.all([
-        SocialSystem._req('/accounts', 'GET'),
-        SocialSystem._req('/admin/flags', 'GET')
-      ]);
-      this.flagsMap = (flRes.ok && flRes.data && typeof flRes.data === 'object') ? flRes.data : {};
+      // Chỉ lấy danh sách tài khoản lưu trữ từ Firebase; cờ Kick/Ban/Mute realtime đi qua WSS
+      const accRes = await SocialSystem._req('/accounts', 'GET');
+      this.flagsMap = {};
       if (accRes.ok && accRes.data && typeof accRes.data === 'object') {
         this.players = Object.entries(accRes.data)
           .filter(([, v]) => v && v.username)
@@ -3904,42 +4029,11 @@
     },
 
     async checkEnforcement() {
-      // 1. Kiểm tra thông báo toàn server
-      const brRes = await SocialSystem._req('/admin/broadcast', 'GET');
-      if (brRes.ok && brRes.data && brRes.data.text && brRes.data.ts) {
-        if (this.lastBroadcastTs === 0) {
-          this.lastBroadcastTs = brRes.data.ts;
-        } else if (brRes.data.ts > this.lastBroadcastTs) {
-          this.lastBroadcastTs = brRes.data.ts;
-          SFX.fanfare();
-          showToast(`📢 ADMIN: ${brRes.data.text}`);
-        }
-      }
-
+      // Quyền Admin (Kick/Ban/Mute/Broadcast) chạy qua WSS; Firebase chỉ kiểm tra quà tặng lưu trữ
       if (!CURRENT_USER || this.isAdmin()) return;
       const k = CloudDB.keyOf(CURRENT_USER);
 
-      // 2. Kiểm tra lệnh Kick / Ban / Cấm Chat
-      const flRes = await SocialSystem._req(`/admin/flags/${k}`, 'GET');
-      if (flRes.ok && flRes.data) {
-        const fl = flRes.data;
-        this.chatMuted = !!fl.chatMuted;
-        if (fl.banned) {
-          await AuthSystem.logout();
-          closeModal();
-          renderAuthScreen('login', `🚫 Tài khoản đã bị Admin khóa! (${fl.banReason || 'Vi phạm quy định'})`);
-          return;
-        }
-        if (fl.kickTs && Number(fl.kickTs) > this.loginTs) {
-          this.loginTs = Date.now();
-          await AuthSystem.logout();
-          closeModal();
-          renderAuthScreen('login', '👢 Bạn đã bị Admin kick khỏi máy chủ!');
-          return;
-        }
-      }
-
-      // 3. Kiểm tra hộp thư quà tặng từ Admin
+      // Kiểm tra hộp thư quà tặng từ Admin
       const gRes = await SocialSystem._req(`/admin/gifts/${k}`, 'GET');
       if (gRes.ok && gRes.data && typeof gRes.data === 'object') {
         const items = Object.values(gRes.data).filter(Boolean);
@@ -10552,15 +10646,143 @@
       };
       WSSClient.pendingRooms[this.roomCode] = roomData;
       WSSClient.connect(false);
-      WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
-      // Luôn ghi bản ghi phòng lên Firebase để 2 thiết bị khác nhau đều tìm thấy phòng
-      const putRes = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'PUT', roomData);
-      if (!putRes.ok && WSSClient.status !== 'connected') {
-        this._lastError = CloudDB.formatError(putRes.error);
+      const sent = WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
+      if (!sent && WSSClient.status !== 'connected') {
+        this._lastError = 'Chưa kết nối được Relay WSS để tạo phòng PvP!';
         this.status = 'idle';
         renderOnlineModal();
       }
       this.startPolling();
+    },
+
+    async joinRoom(rawCode) {
+      this.bindWSS();
+      const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (code.length < 4) {
+        this._lastError = 'Hãy nhập đúng mã phòng 6 ký tự!';
+        renderOnlineModal();
+        return;
+      }
+      this.cleanup();
+      this.status = 'joining';
+      this.roomCode = code;
+      this._lastError = '';
+      renderOnlineModal();
+
+      WSSClient.connect(false);
+      const wssRes = await WSSClient.requestRoom(code, 1800);
+      const room = (wssRes.ok && wssRes.room && wssRes.room.code) ? wssRes.room : null;
+
+      if (!room || !room.code) {
+        this._lastError = `Không tìm thấy phòng "${code}" trên Relay WSS!`;
+        this.status = 'idle';
+        renderOnlineModal();
+        return;
+      }
+      this.role = 'guest';
+      this.hostFac = room.hostFac || 'vt';
+      this.myFac = this.hostFac === 'vt' ? 'hc' : 'vt';
+      this.myHeroId = SAVE.activeHero[this.myFac] || (this.myFac === 'vt' ? 'h_shade' : 'h_volt');
+      ensureHeroDecks(SAVE);
+      this.myDeckId = SAVE.activeDeckId[this.myHeroId] || (SAVE.heroDecks[this.myHeroId]?.[0]?.id || '');
+      this.oppName = room.host?.name || 'Chủ Phòng';
+      this.oppHeroId = room.host?.heroId || (this.hostFac === 'vt' ? 'h_shade' : 'h_volt');
+      this.oppReady = !!room.host?.ready;
+      this.status = 'lobby';
+
+      const guestPayload = {
+        name: this.getPlayerName(), heroId: this.myHeroId, ready: false, deck: getActiveDeckCards(this.myHeroId)
+      };
+      WSSClient.send({ type: 'room_join', code, guest: guestPayload }, true);
+      renderOnlineModal();
+      this.startPolling();
+    },
+
+    async quickMatch(fac = 'vt') {
+      this.bindWSS();
+      WSSClient.connect(false);
+      WSSClient.send({ type: 'room_list', fac }, true);
+      const cached = Object.values(WSSClient.pendingRooms || {}).find(
+        rm => rm && rm.code && !rm.guest && !rm.started && (Date.now() - (rm.createdAt || 0)) < 600000
+      );
+      if (cached) {
+        this.joinRoom(cached.code);
+        return;
+      }
+      this.createRoom(fac);
+    },
+
+    async broadcastLobbyState() {
+      if (!this.roomCode || !this.role) return;
+      const state = {
+        name: this.getPlayerName(), heroId: this.myHeroId, ready: this.myReady,
+        deck: getActiveDeckCards(this.myHeroId)
+      };
+      WSSClient.send({ type: 'room_state', code: this.roomCode, role: this.role, state }, true);
+    },
+
+    async tryHostLaunchMatch() {
+      if (this.role !== 'host' || !this.myReady || !this.oppReady) return;
+      const room = WSSClient.pendingRooms[this.roomCode] || null;
+      if (!room || !room.guest) return;
+      const shuffle = arr => {
+        const a = [...arr];
+        for (let i = a.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [a[i], a[j]] = [a[j], a[i]];
+        }
+        return a;
+      };
+      const hostDeck = shuffle(getActiveDeckCards(this.myHeroId));
+      const guestDeck = shuffle(Array.isArray(room.guest.deck) && room.guest.deck.length >= 20 ? room.guest.deck : getActiveDeckCards(room.guest.heroId));
+      const started = {
+        seed: Math.floor(Math.random() * 0x7fffffff) + 1,
+        hostHeroId: this.myHeroId,
+        guestHeroId: room.guest.heroId,
+        hostName: this.getPlayerName(),
+        guestName: room.guest.name || 'Khách',
+        hostDeck,
+        guestDeck
+      };
+      WSSClient.send({ type: 'room_start', code: this.roomCode, started }, true);
+      this.launchOnlineBattle(started);
+    },
+
+    launchOnlineBattle(st) {
+      if (this.status === 'playing') return;
+      this.status = 'playing';
+      closeModal();
+      const isHost = this.role === 'host';
+      BB.launchBattle(
+        isHost ? st.hostHeroId : st.guestHeroId,
+        isHost ? st.guestHeroId : st.hostHeroId,
+        null, false, false, null, null, null,
+        {
+          roomCode: this.roomCode,
+          seed: st.seed,
+          playerName: isHost ? st.hostName : st.guestName,
+          enemyName: isHost ? st.guestName : st.hostName,
+          playerDeck: isHost ? st.hostDeck : st.guestDeck,
+          enemyDeck: isHost ? st.guestDeck : st.hostDeck
+        }
+      );
+    },
+
+    async send(msg) {
+      if (!this.roomCode || !this.role) return;
+      this._sendSeq++;
+      const pkt = { type: 'pvp_msg', roomCode: this.roomCode, role: this.role, seq: this._sendSeq, ...msg };
+      WSSClient.send(pkt, true);
+    },
+
+    startPolling() {
+      if (this._pollTimer) clearInterval(this._pollTimer);
+      this._pollTimer = setInterval(() => {
+        if (!this.roomCode || this.status === 'idle') return;
+        if (WSSClient.status === 'connected') {
+          WSSClient.send({ type: 'room_get', code: this.roomCode });
+        }
+      }, 1600);
     },
 
     async joinRoom(rawCode) {
@@ -10773,10 +10995,21 @@
 
   function renderOnlineModal() {
     const st = OnlinePvP.status;
+    const wssState = WSSClient.status;
+    const isFallback = wssState !== 'connected' && WSSClient.relayMode === 'firebase_relay';
+    const wssColor = wssState === 'connected' ? '#4ade80' : isFallback ? '#38bdf8' : wssState === 'connecting' ? '#fde047' : '#f87171';
+    const wssText = wssState === 'connected'
+      ? '🟢 Relay WSS: Đã kết nối'
+      : isFallback
+        ? '🔵 Dự phòng Online (Firebase Relay): Sẵn sàng'
+        : wssState === 'connecting'
+          ? '🟡 Relay WSS: Đang nối...'
+          : '🔴 Relay WSS: Mất kết nối';
     if (st === 'hosting' || st === 'joining') {
       openModal(`
         <div style="text-align:center;">
           <div class="comic-title" style="font-size:18px;color:#38bdf8;">🌐 ${st === 'hosting' ? 'PHÒNG ĐANG CHỜ ĐỐI THỦ' : 'ĐANG VÀO PHÒNG...'}</div>
+          <div style="font-size:10.5px;font-weight:900;color:${wssColor};margin-top:3px;">${wssText}</div>
           <div class="comic-box" style="background:#0b1220;padding:14px;margin:10px 0;">
             <div style="font-size:11px;color:#94a3b8;">MÃ PHÒNG CỦA BẠN:</div>
             <div class="comic-title" style="font-size:28px;color:#fde047;letter-spacing:4px;margin:4px 0;">${OnlinePvP.roomCode}</div>
@@ -10823,7 +11056,11 @@
     openModal(`
       <div style="text-align:center;">
         <div class="comic-title" style="font-size:19px;color:#38bdf8;">🌐 ĐẤU ONLINE PVP</div>
-        <div style="font-size:11px;color:#cbd5e1;margin:3px 0 9px;">Tạo phòng mới hoặc nhập mã 6 số của bạn bè để giao đấu!</div>
+        <div style="display:flex;align-items:center;justify-content:center;gap:6px;margin:3px 0 8px;">
+          <span style="font-size:10.5px;font-weight:900;color:${wssColor};">${wssText}</span>
+          <button class="chip" style="padding:2px 7px;font-size:9.5px;background:#1e293b;color:#38bdf8;" onclick="BB.reconnectWSS()">↻ Nối lại</button>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;margin:0 0 9px;">Tạo phòng mới hoặc nhập mã 6 số của bạn bè để giao đấu!</div>
         ${OnlinePvP._lastError ? `<div style="background:#450a0a;border:2px solid #ef4444;border-radius:9px;padding:6px;font-size:11px;color:#fecaca;margin-bottom:8px;">⚠️ ${OnlinePvP._lastError}</div>` : ''}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
           <button class="comic-btn" style="background:${OnlinePvP.hostFac === 'vt' ? '#16a34a' : '#1e293b'};padding:7px;font-size:11.5px;" onclick="BB.setOnlineHostFac('vt')">🌿 Tạo Phe VT</button>
@@ -11327,6 +11564,23 @@
       SFX.click();
       OnlinePvP.quickMatch(OnlinePvP.hostFac);
     },
+    reconnectWSS() {
+      SFX.click();
+      WSSClient.connect(true);
+      renderOnlineModal();
+      showToast('🔄 Đang kết nối lại Relay WSS...');
+    },
+    saveWssUrl() {
+      const inp = document.getElementById('wss-url-input');
+      const ok = WSSClient.setUrl(inp ? inp.value : '');
+      if (ok) {
+        SFX.fanfare();
+        showToast('🌐 Đã cập nhật địa chỉ Relay WSS!');
+      } else {
+        SFX.hit();
+        showToast('⚠️ Địa chỉ WSS phải bắt đầu bằng ws:// hoặc wss://');
+      }
+    },
     copyOnlineCode() {
       const ok = copyTextSafe(OnlinePvP.roomCode);
       SFX.click();
@@ -11582,6 +11836,14 @@
           </div>
           <div style="display:flex;flex-direction:column;gap:8px;">
             ${AdminSystem.isAdmin() ? `<button class="comic-btn" style="background:linear-gradient(180deg,#facc15,#ca8a04);color:#000;text-shadow:none;padding:10px;" onclick="BB.openAdminPanel()">👑 Bảng Điều Khiển Admin</button>` : ''}
+            <div class="comic-box" style="background:#0b1220;padding:8px;text-align:left;">
+              <div style="font-size:10px;font-weight:900;color:#38bdf8;margin-bottom:4px;">🌐 RELAY WEBSOCKET (PVP &amp; ADMIN)</div>
+              <div style="display:flex;gap:5px;">
+                <input id="wss-url-input" type="text" value="${WSSClient.getUrl().replace(/"/g, '&quot;')}" placeholder="wss://..."
+                  style="flex:1;min-width:0;background:#1e293b;border:2px solid #000;border-radius:8px;padding:6px 8px;color:#fde047;font-size:10.5px;font-weight:800;outline:none;" />
+                <button class="comic-btn" style="background:#0284c7;padding:6px 9px;font-size:10.5px;" onclick="BB.saveWssUrl()">Lưu</button>
+              </div>
+            </div>
             <button class="comic-btn" style="background:#db2777;padding:10px;" onclick="BB.openGiftcodeModal()">🎟️ Nhập Giftcode Nhận Quà</button>
             <button class="comic-btn" style="background:#16a34a;padding:10px;" onclick="BB.openAccountModal()">🔐 Tài Khoản (${CURRENT_USER || 'Chế Độ Khách'})</button>
             <button class="comic-btn" style="background:#dc2626;padding:10px;" onclick="BB.resetSave()">🗑️ Xóa Dữ Liệu &amp; Chơi Lại</button>
@@ -11747,10 +12009,12 @@
     async adminKick(username) {
       SFX.click();
       const ts = Date.now();
-      WSSClient.send({ type: 'admin_cmd', action: 'kick', targetUsername: username, ts }, true);
-      const r = await AdminSystem.setFlags(username, { kickTs: ts });
-      if (r.ok || WSSClient.status === 'connected') showToast(`👢 Đã gửi lệnh Kick tới "${username}" (WSS)!`);
-      else showToast(`⚠️ ${CloudDB.formatError(r.error)}`);
+      const sent = WSSClient.send({ type: 'admin_cmd', action: 'kick', targetUsername: username, ts }, true);
+      if (sent || WSSClient.status === 'connected') {
+        showToast(`👢 Đã gửi lệnh Kick tới "${username}" qua WSS!`);
+      } else {
+        showToast('⚠️ Chưa kết nối Relay WSS — đang xếp hàng gửi lệnh Kick!');
+      }
     },
     async adminToggleBan(username) {
       SFX.click();
@@ -11758,12 +12022,24 @@
       const cur = AdminSystem.flagsMap[k] || {};
       const nextBan = !cur.banned;
       const reason = nextBan ? 'Bị khóa bởi Admin' : '';
-      WSSClient.send({ type: 'admin_cmd', action: 'ban', targetUsername: username, banned: nextBan, reason }, true);
-      const r = await AdminSystem.setFlags(username, { banned: nextBan, banReason: reason });
-      if (r.ok || WSSClient.status === 'connected') {
-        renderAdminModal();
-        showToast(nextBan ? `🚫 Đã Ban tài khoản "${username}"!` : `✅ Đã gỡ Ban cho "${username}"!`);
-      } else showToast('⚠️ Lỗi lưu cờ Ban trên Firebase!');
+      const sent = WSSClient.send({ type: 'admin_cmd', action: 'ban', targetUsername: username, banned: nextBan, reason }, true);
+      AdminSystem.flagsMap[k] = { ...cur, banned: nextBan, banReason: reason };
+      renderAdminModal();
+      showToast(sent || WSSClient.status === 'connected'
+        ? (nextBan ? `🚫 Đã gửi lệnh Ban "${username}" qua WSS!` : `✅ Đã gửi lệnh gỡ Ban "${username}" qua WSS!`)
+        : '⚠️ Chưa kết nối Relay WSS — đã xếp hàng lệnh Ban!');
+    },
+    async adminToggleMute(username) {
+      SFX.click();
+      const k = CloudDB.keyOf(username);
+      const cur = AdminSystem.flagsMap[k] || {};
+      const nextMute = !cur.chatMuted;
+      const sent = WSSClient.send({ type: 'admin_cmd', action: 'mute', targetUsername: username, muted: nextMute }, true);
+      AdminSystem.flagsMap[k] = { ...cur, chatMuted: nextMute };
+      renderAdminModal();
+      showToast(sent || WSSClient.status === 'connected'
+        ? (nextMute ? `🔇 Đã gửi lệnh cấm chat "${username}" qua WSS!` : `🔊 Đã gửi lệnh mở chat "${username}" qua WSS!`)
+        : '⚠️ Chưa kết nối Relay WSS — đã xếp hàng lệnh Mute!');
     },
     async adminToggleMute(username) {
       SFX.click();
@@ -11773,31 +12049,10 @@
       WSSClient.send({ type: 'admin_cmd', action: 'mute', targetUsername: username, muted: nextMute }, true);
       const r = await AdminSystem.setFlags(username, { chatMuted: nextMute });
       if (r.ok || WSSClient.status === 'connected') {
+        AdminSystem.flagsMap[k] = { ...cur, chatMuted: nextMute };
         renderAdminModal();
         showToast(nextMute ? `🔇 Đã cấm chat "${username}"!` : `🔊 Đã mở chat cho "${username}"!`);
       } else showToast('⚠️ Lỗi lưu cờ Mute trên Firebase!');
-    },
-    async adminToggleBan(username) {
-      SFX.click();
-      const k = CloudDB.keyOf(username);
-      const cur = AdminSystem.flagsMap[k] || {};
-      const nextBan = !cur.banned;
-      const r = await AdminSystem.setFlags(username, { banned: nextBan, banReason: nextBan ? 'Bị khóa bởi Admin' : '' });
-      if (r.ok) {
-        renderAdminModal();
-        showToast(nextBan ? `🚫 Đã Ban tài khoản "${username}"!` : `✅ Đã gỡ Ban cho "${username}"!`);
-      } else showToast('⚠️ Lỗi kết nối Firebase!');
-    },
-    async adminToggleMute(username) {
-      SFX.click();
-      const k = CloudDB.keyOf(username);
-      const cur = AdminSystem.flagsMap[k] || {};
-      const nextMute = !cur.chatMuted;
-      const r = await AdminSystem.setFlags(username, { chatMuted: nextMute });
-      if (r.ok) {
-        renderAdminModal();
-        showToast(nextMute ? `🔇 Đã cấm chat "${username}"!` : `🔊 Đã mở chat cho "${username}"!`);
-      } else showToast('⚠️ Lỗi kết nối Firebase!');
     },
     adminOpenGift(username) {
       SFX.click();
@@ -11851,10 +12106,10 @@
       if (r.ok) {
         if (inp) inp.value = '';
         SFX.fanfare();
-        showToast('📢 Đã phát thông báo tới toàn bộ server!');
+        showToast('📢 Đã phát thông báo tới toàn bộ server qua WSS!');
       } else {
         SFX.hit();
-        showToast('⚠️ Lỗi gửi thông báo lên Firebase!');
+        showToast('⚠️ Chưa kết nối Relay WSS để phát thông báo!');
       }
     },
     authImportCode() {
