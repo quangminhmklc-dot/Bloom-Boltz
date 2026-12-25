@@ -1730,6 +1730,16 @@
         { name: 'Ép Xung 0-Cost', cost: 0, fx: 'overclock_0', desc: '+1 Điện lượt này và rút ngay 1 lá bài.' },
         { name: 'Đá Lăn Nghiền Nát', cost: 1, fx: 'destroy_le3', desc: 'Tiêu diệt ngay 1 Vệ Thần có Công ≤ 3.' }
       ]
+    },
+    {
+      id: 'h_nightfang', name: 'Huyết Nanh Cơ', faction: 'hc', classes: ['hacam', 'thutinh'],
+      art: { type: 'beast', c1: '#0f766e', c2: '#4c0519', acc: '#f43f5e', v: 20, hat: 2, eye: 5, gear: 2 },
+      sig: { name: 'Nanh Độc Hút Huyết', cost: 1, fx: 'dmg3_heal3', desc: 'Gây 3 sát thương 1 địch và hồi 3 Máu Tướng.' },
+      powers: [
+        { name: 'Độc Dược Chí Tử', cost: 1, fx: 'give_deadly_draw', desc: 'Ban Chí Tử cho 1 Hắc Cơ và rút 1 lá.' },
+        { name: 'Axit Ăn Mòn', cost: 1, fx: 'debuff_22', desc: 'Giảm -2/-2 lên 1 Vệ Thần.' },
+        { name: 'Cuồng Nộ Liên Kích', cost: 1, fx: 'buff_22_frenzy', desc: 'Ban +2/+2 và Liên Kích cho 1 Hắc Cơ.' }
+      ]
     }
   ];
   const HERO_MAP = {};
@@ -3045,17 +3055,23 @@
       const localAccs = this.loadAccounts();
       const localRec = localAccs[key] || null;
 
-      // Kiểm tra cờ khóa tài khoản (Ban) từ Admin trên Firebase
+      // Kiểm tra cờ khóa tài khoản (Ban) từ Firebase có giới hạn thời gian để không treo nút
       if (key !== 'admin') {
-        const flagRes = await AdminSystem.getFlags(uname);
-        if (flagRes.ok && flagRes.data && flagRes.data.banned) {
+        const flagRes = await Promise.race([
+          AdminSystem.getFlags(uname),
+          new Promise(r => setTimeout(() => r({ ok: false, error: 'TIMEOUT' }), 2500))
+        ]);
+        if (flagRes && flagRes.ok && flagRes.data && flagRes.data.banned) {
           return { ok: false, msg: `🚫 Tài khoản đã bị Admin khóa! (${flagRes.data.banReason || 'Vi phạm quy định'})` };
         }
       }
 
-      // Ưu tiên kiểm tra tài khoản trên Firebase Cloud trước
-      const cloudRes = await CloudDB.getAccount(uname);
-      if (cloudRes.ok) {
+      // Ưu tiên kiểm tra tài khoản trên Firebase Cloud (giới hạn 4.5s để tránh kẹt vô hạn)
+      const cloudRes = await Promise.race([
+        CloudDB.getAccount(uname),
+        new Promise(r => setTimeout(() => r({ ok: false, error: 'TIMEOUT' }), 4500))
+      ]);
+      if (cloudRes && cloudRes.ok) {
         const cloudRec = cloudRes.data;
         if (cloudRec && cloudRec.username) {
           if (cloudRec.passHash !== passHash) return { ok: false, msg: 'Mật khẩu không đúng!' };
@@ -3081,7 +3097,7 @@
             updatedAt: Date.now(),
             save: JSON.parse(JSON.stringify(adminSave))
           };
-          await CloudDB.putAccount('admin', adminRec, false);
+          CloudDB.putAccount('admin', adminRec, false);
           this.cacheAccountLocal(adminRec);
           CURRENT_USER = 'admin';
           SAVE = normalizeSave(JSON.parse(JSON.stringify(adminSave)));
@@ -3093,7 +3109,7 @@
         // Chưa có trên Cloud nhưng có tài khoản cũ trên máy -> tự động đẩy lên Cloud
         if (localRec && localRec.passHash === passHash) {
           localRec.updatedAt = Date.now();
-          await CloudDB.putAccount(localRec.username, localRec, false);
+          CloudDB.putAccount(localRec.username, localRec, false);
           CURRENT_USER = localRec.username;
           SAVE = normalizeSave(JSON.parse(JSON.stringify(localRec.save)));
           syncAudioFromSave(SAVE);
@@ -3103,7 +3119,7 @@
         return { ok: false, msg: 'Tài khoản chưa tồn tại! Hãy chuyển sang mục Đăng Ký.' };
       }
 
-      // Fallback nếu mất mạng: thử đăng nhập từ bộ nhớ máy (hoặc tự tạo admin offline)
+      // Fallback nếu mất mạng hoặc Firebase bị chặn Rules: đăng nhập từ bộ nhớ máy
       if (localRec) {
         if (localRec.passHash !== passHash) return { ok: false, msg: 'Mật khẩu không đúng!' };
         CURRENT_USER = localRec.username;
@@ -3132,7 +3148,7 @@
         CloudDB.status = 'offline';
         return { ok: true, user: 'admin', source: 'offline' };
       }
-      return { ok: false, msg: 'Không kết nối được máy chủ Firebase! Kiểm tra mạng rồi thử lại.' };
+      return { ok: false, msg: 'Cloud đang phản hồi chậm/chặn kết nối. Hãy kiểm tra Firebase Rules hoặc thử Đăng Ký/Chơi Khách.' };
     },
     async register(username, password, confirmPass, migrateGuest = false) {
       const uname = String(username || '').trim();
@@ -3142,12 +3158,18 @@
       if (pass.length < 4) return { ok: false, msg: 'Mật khẩu cần tối thiểu 4 ký tự!' };
       if (pass !== String(confirmPass || '')) return { ok: false, msg: 'Mật khẩu xác nhận không khớp!' };
 
-      // Kiểm tra trùng tên trên Firebase Cloud
-      const checkRes = await CloudDB.getAccount(uname);
-      if (!checkRes.ok) {
-        return { ok: false, msg: 'Không kết nối được Firebase để tạo tài khoản! Kiểm tra mạng hoặc Rules.' };
+      const key = uname.toLowerCase();
+      const localAccs = this.loadAccounts();
+      if (localAccs[key]) {
+        return { ok: false, msg: 'Tên tài khoản này đã tồn tại trên máy!' };
       }
-      if (checkRes.data && checkRes.data.username) {
+
+      // Kiểm tra trùng tên trên Firebase Cloud (có timeout 4.5s)
+      const checkRes = await Promise.race([
+        CloudDB.getAccount(uname),
+        new Promise(r => setTimeout(() => r({ ok: false, error: 'TIMEOUT' }), 4500))
+      ]);
+      if (checkRes && checkRes.ok && checkRes.data && checkRes.data.username) {
         return { ok: false, msg: 'Tên tài khoản này đã có người dùng trên hệ thống!' };
       }
 
@@ -3165,17 +3187,19 @@
         save: JSON.parse(JSON.stringify(newSave))
       };
 
-      const putRes = await this.putAccount(uname, rec, false);
-      if (!putRes.ok) {
-        return { ok: false, msg: `Lỗi ghi lên Firebase: ${CloudDB.formatError(putRes.error)}` };
-      }
+      // Sửa lỗi gọi nhầm this.putAccount -> CloudDB.putAccount
+      const putRes = await Promise.race([
+        CloudDB.putAccount(uname, rec, false),
+        new Promise(r => setTimeout(() => r({ ok: false, error: 'TIMEOUT' }), 4500))
+      ]);
 
       this.cacheAccountLocal(rec);
       CURRENT_USER = uname;
       SAVE = normalizeSave(JSON.parse(JSON.stringify(newSave)));
       syncAudioFromSave(SAVE);
       this.setSession(CURRENT_USER);
-      return { ok: true, user: CURRENT_USER };
+      CloudDB.status = (putRes && putRes.ok) ? 'synced' : 'offline';
+      return { ok: true, user: CURRENT_USER, cloudSynced: !!(putRes && putRes.ok) };
     },
     async changePassword(oldPass, newPass) {
       if (!CURRENT_USER) return { ok: false, msg: 'Bạn đang chơi chế độ Khách!' };
@@ -3395,7 +3419,7 @@
 
     ensureUid() {
       if (!SAVE) return '';
-      if (!SAVE.uid || !/^\d{6}$/.test(String(SAVE.uid))) {
+      if (!/^\d{6}$/.test(String(SAVE.uid || ''))) {
         SAVE.uid = String(Math.floor(100000 + Math.random() * 900000));
         persistSave();
       }
@@ -3435,9 +3459,6 @@
       } finally {
         if (timer) clearTimeout(timer);
       }
-    },
-    getAccount(username) {
-      return this.fetchJson(this.accountUrl(username), { method: 'GET', cache: 'no-store' });
     },
 
     myPublicProfile() {
@@ -3726,6 +3747,58 @@
       await this.refreshAll(true);
       renderTopBar();
       renderSocialModal();
+    },
+
+    async acceptInvite(invId) {
+      const inv = this.invites.find(x => x.id === invId);
+      if (!inv) return;
+      const uid = this.ensureUid();
+      await this._req(`/social/invites/${uid}/${invId}`, 'DELETE');
+      await this.refreshAll(true);
+      renderTopBar();
+      if (inv.type === 'coop_boss' && inv.bossId) {
+        this.openCoopRoom(inv.bossId);
+      } else if (inv.type === 'pvp' && inv.roomCode) {
+        closeModal();
+        OnlinePvP.joinRoom(inv.roomCode);
+      }
+    },
+
+    async recordCoopDamage(bossId, dmg) {
+      const bid = String(bossId || '').trim().toUpperCase();
+      if (!bid) return null;
+      const r = await this._req(`/social/coop_boss/${bid}`, 'GET');
+      if (!r.ok || !r.data) return null;
+      const boss = r.data;
+      const me = this.myPublicProfile();
+      boss.hp = Math.max(0, (Number(boss.hp) || 0) - Math.max(0, Number(dmg) || 0));
+      boss.members = boss.members || {};
+      const curDmg = Number(boss.members[me.uid]?.dmg) || 0;
+      boss.members[me.uid] = { uid: me.uid, name: me.name, dmg: curDmg + Math.max(0, Number(dmg) || 0) };
+      await this._req(`/social/coop_boss/${bid}`, 'PUT', boss);
+      this.activeCoop = boss;
+      return boss;
+    },
+
+    async claimCoopReward(bossId) {
+      const bid = String(bossId || '').trim().toUpperCase();
+      if (!bid) return;
+      const r = await this._req(`/social/coop_boss/${bid}`, 'GET');
+      if (!r.ok || !r.data) { showToast('Không tìm thấy phòng Boss!'); return; }
+      const boss = r.data;
+      const uid = this.ensureUid();
+      if ((Number(boss.hp) || 0) > 0) { showToast('Boss chưa bị hạ gục!'); return; }
+      if (boss.claimed && boss.claimed[uid]) { showToast('Bạn đã nhận quà Boss này rồi!'); return; }
+      boss.claimed = boss.claimed || {};
+      boss.claimed[uid] = true;
+      await this._req(`/social/coop_boss/${bid}/claimed/${uid}`, 'PUT', true);
+      this.activeCoop = boss;
+      const reward = rollRandomBossChests(5, 200);
+      addXP(80);
+      persistSave();
+      SFX.fanfare();
+      renderTopBar();
+      showBossChestsModal(`🎉 THƯỞNG BOSS CHUNG (${bid})`, `Hạ gục Boss Lv.${boss.lv || 1}`, reward, false);
     }
   };
 
@@ -10669,12 +10742,15 @@
       this._lastError = '';
       renderOnlineModal();
 
+      let room = null;
       WSSClient.connect(false);
-      const wssRes = await WSSClient.requestRoom(code, 1800);
-      const room = (wssRes.ok && wssRes.room && wssRes.room.code) ? wssRes.room : null;
+      const wssRes = await WSSClient.requestRoom(code, 1200);
+      if (wssRes.ok && wssRes.room && wssRes.room.code) {
+        room = wssRes.room;
+      }
 
       if (!room || !room.code) {
-        this._lastError = `Không tìm thấy phòng "${code}" trên Relay WSS!`;
+        this._lastError = `Không tìm thấy phòng "${code}"! Kiểm tra lại mã hoặc kết nối mạng.`;
         this.status = 'idle';
         renderOnlineModal();
         return;
@@ -10701,13 +10777,15 @@
     async quickMatch(fac = 'vt') {
       this.bindWSS();
       WSSClient.connect(false);
-      WSSClient.send({ type: 'room_list', fac }, true);
-      const cached = Object.values(WSSClient.pendingRooms || {}).find(
-        rm => rm && rm.code && !rm.guest && !rm.started && (Date.now() - (rm.createdAt || 0)) < 600000
-      );
-      if (cached) {
-        this.joinRoom(cached.code);
-        return;
+      WSSClient.send({ type: 'room_list', fac });
+      const r = await SocialSystem._req('/wss_relay/rooms', 'GET');
+      if (r.ok && r.data && typeof r.data === 'object') {
+        const now = Date.now();
+        const openRoom = Object.values(r.data).find(rm => rm && rm.code && !rm.guest && !rm.started && (now - (rm.createdAt || 0)) < 600000);
+        if (openRoom) {
+          this.joinRoom(openRoom.code);
+          return;
+        }
       }
       this.createRoom(fac);
     },
@@ -10723,7 +10801,11 @@
 
     async tryHostLaunchMatch() {
       if (this.role !== 'host' || !this.myReady || !this.oppReady) return;
-      const room = WSSClient.pendingRooms[this.roomCode] || null;
+      let room = WSSClient.pendingRooms[this.roomCode] || null;
+      if (!room || !room.guest) {
+        const r = await WSSClient.requestRoom(this.roomCode, 900);
+        if (r.ok && r.room) room = r.room;
+      }
       if (!room || !room.guest) return;
       const shuffle = arr => {
         const a = [...arr];
@@ -10777,180 +10859,15 @@
 
     startPolling() {
       if (this._pollTimer) clearInterval(this._pollTimer);
-      this._pollTimer = setInterval(() => {
-        if (!this.roomCode || this.status === 'idle') return;
-        if (WSSClient.status === 'connected') {
-          WSSClient.send({ type: 'room_get', code: this.roomCode });
-        }
-      }, 1600);
-    },
-
-    async joinRoom(rawCode) {
-      this.bindWSS();
-      const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-      if (code.length < 4) {
-        this._lastError = 'Hãy nhập đúng mã phòng 6 ký tự!';
-        renderOnlineModal();
-        return;
-      }
-      this.cleanup();
-      this.status = 'joining';
-      this.roomCode = code;
-      this._lastError = '';
-      renderOnlineModal();
-
-      let room = null;
-      WSSClient.connect(false);
-      const wssRes = await WSSClient.requestRoom(code, 900);
-      if (wssRes.ok && wssRes.room && wssRes.room.code) {
-        room = wssRes.room;
-      } else {
-        for (let attempt = 0; attempt < 2 && !room; attempt++) {
-          const r = await SocialSystem._req(`/pvp_rooms/${code}`, 'GET');
-          if (r.ok && r.data && r.data.code) {
-            room = r.data;
-            break;
-          }
-          if (attempt === 0) await new Promise(res => setTimeout(res, 350));
-        }
-      }
-
-      if (!room || !room.code) {
-        this._lastError = `Không tìm thấy phòng "${code}"! Kiểm tra lại mã hoặc kết nối mạng.`;
-        this.status = 'idle';
-        renderOnlineModal();
-        return;
-      }
-      this.role = 'guest';
-      this.hostFac = room.hostFac || 'vt';
-      this.myFac = this.hostFac === 'vt' ? 'hc' : 'vt';
-      this.myHeroId = SAVE.activeHero[this.myFac] || (this.myFac === 'vt' ? 'h_shade' : 'h_volt');
-      ensureHeroDecks(SAVE);
-      this.myDeckId = SAVE.activeDeckId[this.myHeroId] || (SAVE.heroDecks[this.myHeroId]?.[0]?.id || '');
-      this.oppName = room.host?.name || 'Chủ Phòng';
-      this.oppHeroId = room.host?.heroId || (this.hostFac === 'vt' ? 'h_shade' : 'h_volt');
-      this.oppReady = !!room.host?.ready;
-      this.status = 'lobby';
-
-      const guestPayload = {
-        name: this.getPlayerName(), heroId: this.myHeroId, ready: false, deck: getActiveDeckCards(this.myHeroId)
-      };
-      WSSClient.send({ type: 'room_join', code, guest: guestPayload }, true);
-      await SocialSystem._req(`/pvp_rooms/${code}/guest`, 'PUT', guestPayload);
-      renderOnlineModal();
-      this.startPolling();
-    },
-
-    async quickMatch(fac = 'vt') {
-      this.bindWSS();
-      WSSClient.connect(false);
-      WSSClient.send({ type: 'room_list', fac });
-      const r = await SocialSystem._req('/pvp_rooms', 'GET');
-      if (r.ok && r.data && typeof r.data === 'object') {
-        const now = Date.now();
-        const openRoom = Object.values(r.data).find(rm => rm && rm.code && !rm.guest && !rm.started && (now - (rm.createdAt || 0)) < 600000);
-        if (openRoom) {
-          this.joinRoom(openRoom.code);
-          return;
-        }
-      }
-      this.createRoom(fac);
-    },
-
-    async broadcastLobbyState() {
-      if (!this.roomCode || !this.role) return;
-      const state = {
-        name: this.getPlayerName(), heroId: this.myHeroId, ready: this.myReady,
-        deck: getActiveDeckCards(this.myHeroId)
-      };
-      WSSClient.send({ type: 'room_state', code: this.roomCode, role: this.role, state }, true);
-      await SocialSystem._req(`/pvp_rooms/${this.roomCode}/${this.role}`, 'PUT', state);
-    },
-
-    async tryHostLaunchMatch() {
-      if (this.role !== 'host' || !this.myReady || !this.oppReady) return;
-      let room = WSSClient.pendingRooms[this.roomCode] || null;
-      if (!room || !room.guest) {
-        const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'GET');
-        if (r.ok && r.data) room = r.data;
-      }
-      if (!room || !room.guest) return;
-      const shuffle = arr => {
-        const a = [...arr];
-        for (let i = a.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [a[i], a[j]] = [a[j], a[i]];
-        }
-        return a;
-      };
-      const hostDeck = shuffle(getActiveDeckCards(this.myHeroId));
-      const guestDeck = shuffle(Array.isArray(room.guest.deck) && room.guest.deck.length >= 20 ? room.guest.deck : getActiveDeckCards(room.guest.heroId));
-      const started = {
-        seed: Math.floor(Math.random() * 0x7fffffff) + 1,
-        hostHeroId: this.myHeroId,
-        guestHeroId: room.guest.heroId,
-        hostName: this.getPlayerName(),
-        guestName: room.guest.name || 'Khách',
-        hostDeck,
-        guestDeck
-      };
-      WSSClient.send({ type: 'room_start', code: this.roomCode, started }, true);
-      await SocialSystem._req(`/pvp_rooms/${this.roomCode}/started`, 'PUT', started);
-      this.launchOnlineBattle(started);
-    },
-
-    launchOnlineBattle(st) {
-      if (this.status === 'playing') return;
-      this.status = 'playing';
-      closeModal();
-      const isHost = this.role === 'host';
-      BB.launchBattle(
-        isHost ? st.hostHeroId : st.guestHeroId,
-        isHost ? st.guestHeroId : st.hostHeroId,
-        null, false, false, null, null, null,
-        {
-          roomCode: this.roomCode,
-          seed: st.seed,
-          playerName: isHost ? st.hostName : st.guestName,
-          enemyName: isHost ? st.guestName : st.hostName,
-          playerDeck: isHost ? st.hostDeck : st.guestDeck,
-          enemyDeck: isHost ? st.guestDeck : st.hostDeck
-        }
-      );
-    },
-
-    async send(msg) {
-      if (!this.roomCode || !this.role) return;
-      this._sendSeq++;
-      const pkt = { type: 'pvp_msg', roomCode: this.roomCode, role: this.role, seq: this._sendSeq, ...msg };
-      const sentWSS = WSSClient.send(pkt, true);
-      if (!sentWSS || WSSClient.status !== 'connected') {
-        const outPath = `/pvp_rooms/${this.roomCode}/msgs_${this.role}/${this._sendSeq}`;
-        await SocialSystem._req(outPath, 'PUT', { seq: this._sendSeq, ...msg, ts: Date.now() });
-      }
-    },
-
-    startPolling() {
-      if (this._pollTimer) clearInterval(this._pollTimer);
       this._pollTimer = setInterval(async () => {
         if (!this.roomCode || this.status === 'idle') return;
         if (WSSClient.status === 'connected') {
           WSSClient.send({ type: 'room_get', code: this.roomCode });
+        } else {
+          const r = await SocialSystem._req(`/wss_relay/rooms/${this.roomCode}`, 'GET');
+          if (r.ok && r.data && r.data.code) this.applyRoomSnapshot(r.data);
         }
-        const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'GET');
-        if (!r.ok || !r.data) return;
-        const room = r.data;
-        this.applyRoomSnapshot(room);
-        if (this.status === 'playing' && activeBattle && activeBattle.isOnline) {
-          const oppRole = this.role === 'host' ? 'guest' : 'host';
-          const msgs = room[`msgs_${oppRole}`] || {};
-          const keys = Object.keys(msgs).map(Number).filter(n => n > this._lastSeq).sort((a, b) => a - b);
-          for (const k of keys) {
-            this._lastSeq = k;
-            this.handleRemoteMsg(msgs[k]);
-          }
-        }
-      }, 1400);
+      }, 1500);
     },
 
     handleRemoteMsg(msg) {
@@ -11899,11 +11816,17 @@
       const p = document.getElementById('auth-pass-input')?.value || '';
       AUTH_BUSY = true;
       renderAuthScreen('login', '', u);
-      const res = await AuthSystem.login(u, p);
-      AUTH_BUSY = false;
-      if (!res.ok) {
+      let res = null;
+      try {
+        res = await AuthSystem.login(u, p);
+      } catch (err) {
+        res = { ok: false, msg: 'Lỗi kết nối Cloud: ' + (err && err.message ? err.message : 'Vui lòng thử lại!') };
+      } finally {
+        AUTH_BUSY = false;
+      }
+      if (!res || !res.ok) {
         SFX.hit();
-        renderAuthScreen('login', res.msg, u);
+        renderAuthScreen('login', (res && res.msg) || 'Đăng nhập thất bại!', u);
         return;
       }
       SFX.fanfare();
@@ -11927,11 +11850,17 @@
       const mig = !!(migEl && migEl.checked);
       AUTH_BUSY = true;
       renderAuthScreen('register', '', u);
-      const res = await AuthSystem.register(u, p, p2, mig);
-      AUTH_BUSY = false;
-      if (!res.ok) {
+      let res = null;
+      try {
+        res = await AuthSystem.register(u, p, p2, mig);
+      } catch (err) {
+        res = { ok: false, msg: 'Lỗi tạo tài khoản: ' + (err && err.message ? err.message : 'Vui lòng thử lại!') };
+      } finally {
+        AUTH_BUSY = false;
+      }
+      if (!res || !res.ok) {
         SFX.hit();
-        renderAuthScreen('register', res.msg, u);
+        renderAuthScreen('register', (res && res.msg) || 'Đăng ký thất bại!', u);
         return;
       }
       SFX.fanfare();
@@ -11939,7 +11868,9 @@
       SocialSystem.init();
       AdminSystem.onSessionStart();
       this.go('home');
-      showToast(`☁️ Đã tạo tài khoản Online "${res.user}" trên Firebase!`);
+      showToast(res.cloudSynced
+        ? `☁️ Đã tạo tài khoản Online "${res.user}" trên Firebase!`
+        : `💾 Đã tạo tài khoản "${res.user}" (lưu trên máy)!`);
     },
     authGuest() {
       if (AUTH_BUSY) return;
@@ -12022,24 +11953,11 @@
       const cur = AdminSystem.flagsMap[k] || {};
       const nextBan = !cur.banned;
       const reason = nextBan ? 'Bị khóa bởi Admin' : '';
-      const sent = WSSClient.send({ type: 'admin_cmd', action: 'ban', targetUsername: username, banned: nextBan, reason }, true);
+      WSSClient.send({ type: 'admin_cmd', action: 'ban', targetUsername: username, banned: nextBan, reason }, true);
+      await AdminSystem.setFlags(username, { banned: nextBan, banReason: reason });
       AdminSystem.flagsMap[k] = { ...cur, banned: nextBan, banReason: reason };
       renderAdminModal();
-      showToast(sent || WSSClient.status === 'connected'
-        ? (nextBan ? `🚫 Đã gửi lệnh Ban "${username}" qua WSS!` : `✅ Đã gửi lệnh gỡ Ban "${username}" qua WSS!`)
-        : '⚠️ Chưa kết nối Relay WSS — đã xếp hàng lệnh Ban!');
-    },
-    async adminToggleMute(username) {
-      SFX.click();
-      const k = CloudDB.keyOf(username);
-      const cur = AdminSystem.flagsMap[k] || {};
-      const nextMute = !cur.chatMuted;
-      const sent = WSSClient.send({ type: 'admin_cmd', action: 'mute', targetUsername: username, muted: nextMute }, true);
-      AdminSystem.flagsMap[k] = { ...cur, chatMuted: nextMute };
-      renderAdminModal();
-      showToast(sent || WSSClient.status === 'connected'
-        ? (nextMute ? `🔇 Đã gửi lệnh cấm chat "${username}" qua WSS!` : `🔊 Đã gửi lệnh mở chat "${username}" qua WSS!`)
-        : '⚠️ Chưa kết nối Relay WSS — đã xếp hàng lệnh Mute!');
+      showToast(nextBan ? `🚫 Đã Ban "${username}"!` : `✅ Đã gỡ Ban "${username}"!`);
     },
     async adminToggleMute(username) {
       SFX.click();
@@ -12047,12 +11965,10 @@
       const cur = AdminSystem.flagsMap[k] || {};
       const nextMute = !cur.chatMuted;
       WSSClient.send({ type: 'admin_cmd', action: 'mute', targetUsername: username, muted: nextMute }, true);
-      const r = await AdminSystem.setFlags(username, { chatMuted: nextMute });
-      if (r.ok || WSSClient.status === 'connected') {
-        AdminSystem.flagsMap[k] = { ...cur, chatMuted: nextMute };
-        renderAdminModal();
-        showToast(nextMute ? `🔇 Đã cấm chat "${username}"!` : `🔊 Đã mở chat cho "${username}"!`);
-      } else showToast('⚠️ Lỗi lưu cờ Mute trên Firebase!');
+      await AdminSystem.setFlags(username, { chatMuted: nextMute });
+      AdminSystem.flagsMap[k] = { ...cur, chatMuted: nextMute };
+      renderAdminModal();
+      showToast(nextMute ? `🔇 Đã cấm chat "${username}"!` : `🔊 Đã mở chat cho "${username}"!`);
     },
     adminOpenGift(username) {
       SFX.click();
