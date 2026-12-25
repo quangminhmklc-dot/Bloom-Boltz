@@ -1046,97 +1046,143 @@
   const SLOTS_KEY = 'bloom_bolt_v6_slots';
   const AUTH_ACCOUNTS_KEY = 'bloom_bolt_accounts_v1';
   const AUTH_SESSION_KEY = 'bloom_bolt_session_v1';
+  const FIREBASE_DB_URL = 'https://bloom-bolt-633e4-default-rtdb.asia-southeast1.firebasedatabase.app';
   const LEGACY_SAVE_KEYS = ['bloom_bolt_v5_main', 'bloom_bolt_v4_main', 'bloom_bolt_v3_main', 'bloom_bolt_save', 'bb5_save'];
   const LEGACY_SLOT_KEYS = ['bloom_bolt_v5_slots', 'bloom_bolt_v4_slots', 'bloom_bolt_slots'];
   let SAVE = null;
   let CURRENT_USER = null;
+  let AUTH_BUSY = false;
+
+  // Lớp kết nối Firebase Realtime Database qua REST API (chạy mượt mọi trình duyệt, không cần SDK ngoài)
+  const CloudDB = {
+    status: 'ready', // ready | syncing | synced | offline
+    lastSyncAt: '',
+    _pushTimer: null,
+    _pendingUser: null,
+    _pendingRec: null,
+    keyOf(username) {
+      const clean = String(username || '').trim().toLowerCase().replace(/[.#$\[\]\/]/g, '_');
+      return encodeURIComponent(clean);
+    },
+    accountUrl(username) {
+      return `${FIREBASE_DB_URL}/accounts/${this.keyOf(username)}.json`;
+    },
+    async fetchJson(url, opts = {}, timeoutMs = 8000) {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      try {
+        const res = await fetch(url, { ...opts, signal: ctrl ? ctrl.signal : undefined });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: err && err.message ? err.message : 'network_error' };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+    async getAccount(username) {
+      return this.fetchJson(this.accountUrl(username), { method: 'GET', cache: 'no-store' });
+    },
+    async putAccount(username, record, keepalive = false) {
+      this.status = 'syncing';
+      const r = await this.fetchJson(this.accountUrl(username), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+        keepalive: !!keepalive
+      });
+      if (r.ok) {
+        this.status = 'synced';
+        this.lastSyncAt = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+      } else {
+        this.status = 'offline';
+      }
+      return r;
+    },
+    schedulePush(username, record) {
+      if (!username || !record) return;
+      this._pendingUser = username;
+      this._pendingRec = JSON.parse(JSON.stringify(record));
+      if (this._pushTimer) clearTimeout(this._pushTimer);
+      this._pushTimer = setTimeout(() => {
+        this._pushTimer = null;
+        if (this._pendingUser && this._pendingRec) {
+          const u = this._pendingUser;
+          const rec = this._pendingRec;
+          this._pendingUser = null;
+          this._pendingRec = null;
+          this.putAccount(u, rec, false);
+        }
+      }, 900);
+    },
+    async flushPush(keepalive = false) {
+      if (this._pushTimer) {
+        clearTimeout(this._pushTimer);
+        this._pushTimer = null;
+      }
+      if (this._pendingUser && this._pendingRec) {
+        const u = this._pendingUser;
+        const rec = this._pendingRec;
+        this._pendingUser = null;
+        this._pendingRec = null;
+        return this.putAccount(u, rec, keepalive);
+      }
+      if (CURRENT_USER && SAVE) {
+        const accs = AuthSystem.loadAccounts();
+        const rec = accs[CURRENT_USER.toLowerCase()];
+        if (rec) return this.putAccount(CURRENT_USER, rec, keepalive);
+      }
+      return { ok: true };
+    }
+  };
+
   const SafeStorage = {
     mode: 'local',
     mem: {},
     init() {
       try {
-        const k = '__bb_test__';
-        window.localStorage.setItem(k, '1');
-        window.localStorage.removeItem(k);
+        const t = '__bb_test__';
+        window.localStorage.setItem(t, '1');
+        window.localStorage.removeItem(t);
         this.mode = 'local';
         return;
       } catch (e) {}
       try {
-        const k = '__bb_test__';
-        window.sessionStorage.setItem(k, '1');
-        window.sessionStorage.removeItem(k);
+        const t = '__bb_test__';
+        window.sessionStorage.setItem(t, '1');
+        window.sessionStorage.removeItem(t);
         this.mode = 'session';
         return;
       } catch (e) {}
       this.mode = 'memory';
     },
+    get(k) {
+      try {
+        if (this.mode === 'local') return window.localStorage.getItem(k);
+        if (this.mode === 'session') return window.sessionStorage.getItem(k);
+      } catch (e) {}
+      return Object.prototype.hasOwnProperty.call(this.mem, k) ? this.mem[k] : null;
+    },
+    set(k, v) {
+      try {
+        if (this.mode === 'local') { window.localStorage.setItem(k, v); return { ok: true, mode: 'local' }; }
+        if (this.mode === 'session') { window.sessionStorage.setItem(k, v); return { ok: true, mode: 'session' }; }
+      } catch (e) {}
+      this.mem[k] = String(v);
+      return { ok: true, mode: 'memory' };
+    },
+    remove(k) {
+      try {
+        if (this.mode === 'local') window.localStorage.removeItem(k);
+        else if (this.mode === 'session') window.sessionStorage.removeItem(k);
+      } catch (e) {}
+      delete this.mem[k];
+    },
     modeLabel() {
-      if (this.mode === 'local') return 'Bộ nhớ máy (Tự động bền vững)';
-      if (this.mode === 'session') return 'Bộ nhớ phiên (Hỗ trợ sao lưu Mã/JSON)';
-      return 'Bộ nhớ tạm (Dùng Chép Mã / Tải .JSON để giữ lâu dài)';
-    },
-    get(key) {
-      try {
-        const v = window.localStorage.getItem(key);
-        if (v !== null) return v;
-      } catch (e) {}
-      try {
-        const v = window.sessionStorage.getItem(key);
-        if (v !== null) return v;
-      } catch (e) {}
-      try {
-        if (window.name && window.name.startsWith('BB_STORE:')) {
-          const bag = JSON.parse(window.name.slice(9));
-          if (bag && bag[key]) return bag[key];
-        }
-      } catch (e) {}
-      return this.mem[key] || null;
-    },
-    set(key, val) {
-      this.mem[key] = val;
-      let savedMode = 'memory';
-      try {
-        window.localStorage.setItem(key, val);
-        this.mode = 'local';
-        savedMode = 'local';
-      } catch (e) {
-        // Nếu đầy bộ nhớ cục bộ, thử dọn khóa rác cũ rồi ghi lại 1 lần
-        try {
-          window.localStorage.removeItem('__bb_test__');
-          window.localStorage.setItem(key, val);
-          this.mode = 'local';
-          savedMode = 'local';
-        } catch (e2) {}
-      }
-      try {
-        window.sessionStorage.setItem(key, val);
-        if (savedMode === 'memory') {
-          this.mode = 'session';
-          savedMode = 'session';
-        }
-      } catch (e) {}
-      try {
-        let bag = {};
-        if (window.name && window.name.startsWith('BB_STORE:')) {
-          bag = JSON.parse(window.name.slice(9)) || {};
-        }
-        bag[key] = val;
-        const serialized = 'BB_STORE:' + JSON.stringify(bag);
-        if (serialized.length < 1800000) window.name = serialized;
-      } catch (e) {}
-      return { ok: true, mode: savedMode };
-    },
-    remove(key) {
-      delete this.mem[key];
-      try { window.localStorage.removeItem(key); } catch (e) {}
-      try { window.sessionStorage.removeItem(key); } catch (e) {}
-      try {
-        if (window.name && window.name.startsWith('BB_STORE:')) {
-          const bag = JSON.parse(window.name.slice(9)) || {};
-          delete bag[key];
-          window.name = 'BB_STORE:' + JSON.stringify(bag);
-        }
-      } catch (e) {}
+      if (this.mode === 'local') return '💾 Bộ nhớ trình duyệt (Local)';
+      if (this.mode === 'session') return '⏳ Bộ nhớ phiên tạm (Session)';
+      return '⚠️ Bộ nhớ RAM tạm (Preview/Sandbox)';
     }
   };
   SafeStorage.init();
@@ -2326,10 +2372,12 @@
         return parsed;
       } catch (e) {}
     }
-    return createDefaultSave();
+    const fresh = createDefaultSave();
+    syncAudioFromSave(fresh);
+    return fresh;
   }
 
-  function persistSave() {
+  function persistSave(immediateCloud = false) {
     if (!SAVE) return { ok: false, mode: 'memory' };
     try {
       SAVE.lastSavedAt = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
@@ -2337,9 +2385,14 @@
         const accs = AuthSystem.loadAccounts();
         const key = CURRENT_USER.toLowerCase();
         if (accs[key]) {
-          accs[key].save = SAVE;
+          // Chỉ lưu vào đúng tài khoản đang đăng nhập, KHÔNG ghi đè lên dữ liệu Chế Độ Khách
+          accs[key].save = JSON.parse(JSON.stringify(SAVE));
           accs[key].lastSavedAt = SAVE.lastSavedAt;
-          AuthSystem.saveAccounts(accs);
+          accs[key].updatedAt = Date.now();
+          const res = AuthSystem.saveAccounts(accs);
+          if (immediateCloud) CloudDB.putAccount(CURRENT_USER, accs[key], false);
+          else CloudDB.schedulePush(CURRENT_USER, accs[key]);
+          return res;
         }
       }
       return SafeStorage.set(SAVE_KEY, JSON.stringify(SAVE));
@@ -2451,7 +2504,7 @@
   }
 
   /* =========================================================================
-     2B. ACCOUNT & LOGIN SYSTEM (TỰ ĐỘNG LƯU THEO TÀI KHOẢN)
+     2B. ACCOUNT & LOGIN SYSTEM (TỰ ĐỘNG LƯU ONLINE QUA FIREBASE REALTIME DB)
      ========================================================================= */
   const AuthSystem = {
     hashPass(str) {
@@ -2472,6 +2525,12 @@
     },
     saveAccounts(accs) {
       return SafeStorage.set(AUTH_ACCOUNTS_KEY, JSON.stringify(accs || {}));
+    },
+    cacheAccountLocal(rec) {
+      if (!rec || !rec.username) return;
+      const accs = this.loadAccounts();
+      accs[rec.username.toLowerCase()] = JSON.parse(JSON.stringify(rec));
+      this.saveAccounts(accs);
     },
     getSession() {
       try {
@@ -2494,30 +2553,86 @@
       syncAudioFromSave(SAVE);
       return true;
     },
+    async pullSessionFromCloud() {
+      const sess = this.getSession();
+      if (!sess) return { ok: false };
+      const r = await CloudDB.getAccount(sess);
+      if (!r.ok || !r.data || !r.data.save) return { ok: false };
+      const cloudRec = r.data;
+      const accs = this.loadAccounts();
+      const localRec = accs[sess.toLowerCase()];
+      const cloudTs = Number(cloudRec.updatedAt) || 0;
+      const localTs = Number(localRec && localRec.updatedAt) || 0;
+      if (!localRec || cloudTs >= localTs) {
+        this.cacheAccountLocal(cloudRec);
+        CURRENT_USER = cloudRec.username || sess;
+        SAVE = normalizeSave(JSON.parse(JSON.stringify(cloudRec.save)));
+        syncAudioFromSave(SAVE);
+        CloudDB.status = 'synced';
+        CloudDB.lastSyncAt = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+        return { ok: true, updated: true };
+      } else {
+        await CloudDB.putAccount(CURRENT_USER, localRec, false);
+        return { ok: true, updated: false };
+      }
+    },
     hasExistingGuestProgress() {
       try {
         return !!(SafeStorage.get(SAVE_KEY) || LEGACY_SAVE_KEYS.some(k => SafeStorage.get(k)));
       } catch (e) { return false; }
     },
-    login(username, password) {
+    async login(username, password) {
       const uname = String(username || '').trim();
       const pass = String(password || '');
       if (uname.length < 3) return { ok: false, msg: 'Tên tài khoản cần ít nhất 3 ký tự!' };
       if (!pass) return { ok: false, msg: 'Vui lòng nhập mật khẩu!' };
-      const accs = this.loadAccounts();
-      const key = uname.toLowerCase();
-      const rec = accs[key];
-      if (!rec) return { ok: false, msg: 'Tài khoản chưa tồn tại! Hãy chuyển sang mục Đăng Ký.' };
-      if (rec.passHash !== this.hashPass(pass)) return { ok: false, msg: 'Mật khẩu không đúng!' };
 
-      CURRENT_USER = rec.username;
-      SAVE = normalizeSave(rec.save);
-      syncAudioFromSave(SAVE);
-      this.setSession(CURRENT_USER);
-      persistSave();
-      return { ok: true, user: CURRENT_USER };
+      const passHash = this.hashPass(pass);
+      const key = uname.toLowerCase();
+      const localAccs = this.loadAccounts();
+      const localRec = localAccs[key] || null;
+
+      // Ưu tiên kiểm tra tài khoản trên Firebase Cloud trước
+      const cloudRes = await CloudDB.getAccount(uname);
+      if (cloudRes.ok) {
+        const cloudRec = cloudRes.data;
+        if (cloudRec && cloudRec.username) {
+          if (cloudRec.passHash !== passHash) return { ok: false, msg: 'Mật khẩu không đúng!' };
+          this.cacheAccountLocal(cloudRec);
+          CURRENT_USER = cloudRec.username;
+          SAVE = normalizeSave(JSON.parse(JSON.stringify(cloudRec.save || createDefaultSave())));
+          syncAudioFromSave(SAVE);
+          this.setSession(CURRENT_USER);
+          CloudDB.status = 'synced';
+          CloudDB.lastSyncAt = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+          return { ok: true, user: CURRENT_USER, source: 'cloud' };
+        }
+        // Chưa có trên Cloud nhưng có tài khoản cũ trên máy -> tự động đẩy lên Cloud
+        if (localRec && localRec.passHash === passHash) {
+          localRec.updatedAt = Date.now();
+          await CloudDB.putAccount(localRec.username, localRec, false);
+          CURRENT_USER = localRec.username;
+          SAVE = normalizeSave(JSON.parse(JSON.stringify(localRec.save)));
+          syncAudioFromSave(SAVE);
+          this.setSession(CURRENT_USER);
+          return { ok: true, user: CURRENT_USER, source: 'migrated' };
+        }
+        return { ok: false, msg: 'Tài khoản chưa tồn tại! Hãy chuyển sang mục Đăng Ký.' };
+      }
+
+      // Fallback nếu mất mạng: thử đăng nhập từ bộ nhớ máy
+      if (localRec) {
+        if (localRec.passHash !== passHash) return { ok: false, msg: 'Mật khẩu không đúng!' };
+        CURRENT_USER = localRec.username;
+        SAVE = normalizeSave(JSON.parse(JSON.stringify(localRec.save)));
+        syncAudioFromSave(SAVE);
+        this.setSession(CURRENT_USER);
+        CloudDB.status = 'offline';
+        return { ok: true, user: CURRENT_USER, source: 'offline' };
+      }
+      return { ok: false, msg: 'Không kết nối được máy chủ Firebase! Kiểm tra mạng rồi thử lại.' };
     },
-    register(username, password, confirmPass, migrateGuest = true) {
+    async register(username, password, confirmPass, migrateGuest = false) {
       const uname = String(username || '').trim();
       const pass = String(password || '');
       if (uname.length < 3 || uname.length > 18) return { ok: false, msg: 'Tên tài khoản từ 3–18 ký tự!' };
@@ -2525,30 +2640,42 @@
       if (pass.length < 4) return { ok: false, msg: 'Mật khẩu cần tối thiểu 4 ký tự!' };
       if (pass !== String(confirmPass || '')) return { ok: false, msg: 'Mật khẩu xác nhận không khớp!' };
 
-      const accs = this.loadAccounts();
-      const key = uname.toLowerCase();
-      if (accs[key]) return { ok: false, msg: 'Tên tài khoản này đã có người dùng!' };
+      // Kiểm tra trùng tên trên Firebase Cloud
+      const checkRes = await CloudDB.getAccount(uname);
+      if (!checkRes.ok) {
+        return { ok: false, msg: 'Không kết nối được Firebase để tạo tài khoản! Kiểm tra mạng hoặc Rules.' };
+      }
+      if (checkRes.data && checkRes.data.username) {
+        return { ok: false, msg: 'Tên tài khoản này đã có người dùng trên hệ thống!' };
+      }
 
       const newSave = (migrateGuest && this.hasExistingGuestProgress()) ? loadSave() : createDefaultSave();
       newSave.profile = newSave.profile || { name: uname, avatarHeroId: 'h_shade', title: 'Tân Binh', frame: 'gold' };
       newSave.profile.name = uname.slice(0, 16);
 
-      accs[key] = {
+      const nowTime = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+      const rec = {
         username: uname,
         passHash: this.hashPass(pass),
         createdAt: new Date().toLocaleDateString('vi-VN'),
-        lastSavedAt: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
-        save: newSave
+        lastSavedAt: nowTime,
+        updatedAt: Date.now(),
+        save: JSON.parse(JSON.stringify(newSave))
       };
-      this.saveAccounts(accs);
+
+      const putRes = await CloudDB.putAccount(uname, rec, false);
+      if (!putRes.ok) {
+        return { ok: false, msg: 'Lỗi ghi dữ liệu lên Firebase! Hãy kiểm tra Rules đang để write: true.' };
+      }
+
+      this.cacheAccountLocal(rec);
       CURRENT_USER = uname;
-      SAVE = normalizeSave(newSave);
+      SAVE = normalizeSave(JSON.parse(JSON.stringify(newSave)));
       syncAudioFromSave(SAVE);
       this.setSession(CURRENT_USER);
-      persistSave();
       return { ok: true, user: CURRENT_USER };
     },
-    changePassword(oldPass, newPass) {
+    async changePassword(oldPass, newPass) {
       if (!CURRENT_USER) return { ok: false, msg: 'Bạn đang chơi chế độ Khách!' };
       if (String(newPass || '').length < 4) return { ok: false, msg: 'Mật khẩu mới cần tối thiểu 4 ký tự!' };
       const accs = this.loadAccounts();
@@ -2556,11 +2683,15 @@
       if (!rec) return { ok: false, msg: 'Không tìm thấy tài khoản!' };
       if (rec.passHash !== this.hashPass(oldPass)) return { ok: false, msg: 'Mật khẩu cũ không đúng!' };
       rec.passHash = this.hashPass(newPass);
+      rec.updatedAt = Date.now();
       this.saveAccounts(accs);
+      const putRes = await CloudDB.putAccount(CURRENT_USER, rec, false);
+      if (!putRes.ok) return { ok: false, msg: 'Đã đổi trên máy nhưng chưa đồng bộ được lên Cloud!' };
       return { ok: true };
     },
-    logout() {
-      persistSave();
+    async logout() {
+      persistSave(true);
+      await CloudDB.flushPush(false);
       CURRENT_USER = null;
       this.setSession(null);
     }
@@ -2569,26 +2700,19 @@
   function renderAuthScreen(tab = 'login', errMsg = '', prefillUser = '') {
     const ov = document.getElementById('auth-overlay');
     if (!ov) return;
-    const accs = Object.values(AuthSystem.loadAccounts());
+    const accs = Object.values(AuthSystem.loadAccounts()).filter(a => a && a.username);
     const hasGuest = AuthSystem.hasExistingGuestProgress();
     const isReg = tab === 'register';
     const isRestore = tab === 'restore';
-    const isTempStorage = SafeStorage.mode !== 'local';
 
     ov.innerHTML = `
       <div class="auth-card">
         <div class="auth-header">
           <div class="comic-title" style="font-size:21px;color:#fde047;letter-spacing:0.5px;">⚔️ BLOOM &amp; BOLT</div>
-          <div style="font-size:11px;color:#94a3b8;font-weight:700;margin-top:3px;">
-            ${isRestore ? 'Khôi phục tiến độ từ Mã Lưu hoặc tệp .JSON' : isReg ? 'Tạo tài khoản mới để tự động lưu tiến độ' : 'Đăng nhập tài khoản để tiếp tục hành trình'}
+          <div style="font-size:11px;color:#38bdf8;font-weight:800;margin-top:3px;">
+            ${isRestore ? 'Khôi phục tiến độ từ Mã Lưu hoặc tệp .JSON' : '☁️ Tài khoản Online — Đồng bộ tự động mọi máy & trình duyệt'}
           </div>
         </div>
-
-        ${isTempStorage ? `
-          <div style="background:#1e293b;border:1.5px solid #f59e0b;border-radius:10px;padding:7px 9px;font-size:10.5px;color:#fde68a;margin-bottom:10px;line-height:1.35;">
-            ⚠️ <b>Lưu ý:</b> Khung Preview dùng bộ nhớ tạm nên tài khoản có thể mất khi tải lại trang. Hãy dùng <b>Chép Mã / .JSON</b> trong mục <b>⚙️ Cài Đặt → 🔐 Tài Khoản</b> để giữ dữ liệu lâu dài!
-          </div>
-        ` : ''}
 
         ${isRestore ? `
           ${errMsg ? `
@@ -2648,15 +2772,15 @@
               </div>
               ${hasGuest ? `
                 <label style="display:flex;align-items:center;gap:7px;font-size:11px;color:#e2e8f0;font-weight:700;cursor:pointer;padding:2px 0;">
-                  <input id="auth-migrate-chk" type="checkbox" checked style="width:15px;height:15px;accent-color:#22c55e;" />
-                  <span>Chuyển tiến độ hiện có vào tài khoản mới</span>
+                  <input id="auth-migrate-chk" type="checkbox" ${accs.length === 0 ? 'checked' : ''} style="width:15px;height:15px;accent-color:#22c55e;" />
+                  <span>Chuyển tiến độ Chế Độ Khách vào tài khoản mới</span>
                 </label>
               ` : ''}
             ` : ''}
           </div>
 
-          <button class="comic-btn" style="width:100%;padding:10px;font-size:13.5px;background:${isReg ? '#16a34a' : '#2563eb'};margin-bottom:10px;" onclick="${isReg ? 'BB.authRegister()' : 'BB.authLogin()'}">
-            ${isReg ? 'TẠO TÀI KHOẢN' : 'ĐĂNG NHẬP'}
+          <button class="comic-btn" style="width:100%;padding:10px;font-size:13.5px;background:${isReg ? '#16a34a' : '#2563eb'};margin-bottom:10px;" ${AUTH_BUSY ? 'disabled' : ''} onclick="${isReg ? 'BB.authRegister()' : 'BB.authLogin()'}">
+            ${AUTH_BUSY ? '⏳ ĐANG KẾT NỐI CLOUD...' : (isReg ? 'TẠO TÀI KHOẢN ONLINE' : 'ĐĂNG NHẬP ONLINE')}
           </button>
 
           ${!isReg && accs.length > 0 ? `
@@ -2697,6 +2821,13 @@
     SFX.click();
     const isLogged = !!CURRENT_USER;
     const uniqueOwned = Object.values(SAVE.collection || {}).filter(v => v > 0).length;
+    const cloudBadge = !isLogged
+      ? { bg: '#d97706', text: '⚠️ Chưa đăng nhập' }
+      : CloudDB.status === 'offline'
+        ? { bg: '#dc2626', text: '⚠️ Mất mạng (Lưu máy)' }
+        : CloudDB.status === 'syncing'
+          ? { bg: '#0284c7', text: '⏳ Đang đồng bộ...' }
+          : { bg: '#16a34a', text: '☁️ Đã lưu Firebase' };
     openModal(`
       <div style="text-align:center;">
         <div class="comic-title" style="font-size:18px;color:#38bdf8;">🔐 TÀI KHOẢN CỦA BẠN</div>
@@ -2705,19 +2836,22 @@
             <div class="comic-title" style="font-size:15px;color:#fde047;">
               ${isLogged ? `👤 ${CURRENT_USER}` : '🎮 Chế Độ Khách'}
             </div>
-            <span style="font-size:10px;font-weight:900;padding:2px 7px;border-radius:999px;background:${isLogged ? '#16a34a' : '#d97706'};color:#fff;">
-              ${isLogged ? '✅ Tự động lưu' : '⚠️ Chưa đăng nhập'}
+            <span style="font-size:10px;font-weight:900;padding:2px 7px;border-radius:999px;background:${cloudBadge.bg};color:#fff;">
+              ${cloudBadge.text}
             </span>
           </div>
           <div style="font-size:11px;color:#cbd5e1;margin-top:5px;">
             ⭐ Lv.${SAVE.level || 1} • 💎 ${SAVE.gems.toLocaleString()} • 🃏 ${uniqueOwned}/${CARDS.length} lá • 🦸 ${(SAVE.unlockedHeroes || []).length}/${HEROES.length} Tướng
           </div>
           <div style="font-size:10px;color:#94a3b8;margin-top:3px;">
-            ${isLogged ? `Mọi trận đấu &amp; vật phẩm tự động đồng bộ vào tài khoản "${CURRENT_USER}"${SAVE.lastSavedAt ? ` (lúc ${SAVE.lastSavedAt})` : ''}.` : 'Đăng ký tài khoản để giữ tiến độ riêng biệt và dễ chuyển đổi nhiều tài khoản!'}
+            ${isLogged
+              ? `☁️ Tài khoản "${CURRENT_USER}" tự động đồng bộ Firebase Cloud (đăng nhập được trên mọi máy & Safari)${CloudDB.lastSyncAt ? ` • Đồng bộ lúc ${CloudDB.lastSyncAt}` : ''}.`
+              : 'Đăng ký tài khoản Online để chơi cùng 1 tiến độ trên điện thoại, máy tính và Safari!'}
           </div>
         </div>
 
         ${isLogged ? `
+          <button class="comic-btn" style="width:100%;background:#0284c7;padding:8px;font-size:11.5px;margin-bottom:8px;" onclick="BB.syncCloudNow()">☁️ ĐỒNG BỘ CLOUD NGAY</button>
           <div class="comic-box" style="background:#1e293b;padding:8px;margin-bottom:9px;text-align:left;">
             <div style="font-size:10.5px;font-weight:900;color:#fde047;margin-bottom:5px;">🔑 ĐỔI MẬT KHẨU</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-bottom:6px;">
@@ -2727,7 +2861,7 @@
             <button class="comic-btn" style="width:100%;background:#0284c7;padding:6px;font-size:11px;" onclick="BB.authChangePassword()">Cập Nhật Mật Khẩu</button>
           </div>
         ` : `
-          <button class="comic-btn" style="width:100%;background:#22c55e;padding:10px;font-size:12.5px;margin-bottom:8px;" onclick="BB.closeModal();BB.renderAuthScreen('register')">✨ ĐĂNG KÝ / ĐĂNG NHẬP NGAY</button>
+          <button class="comic-btn" style="width:100%;background:#22c55e;padding:10px;font-size:12.5px;margin-bottom:8px;" onclick="BB.closeModal();BB.renderAuthScreen('register')">✨ ĐĂNG KÝ / ĐĂNG NHẬP ONLINE</button>
         `}
 
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:8px;">
@@ -2774,8 +2908,8 @@
     _qmTimer: null,
     _connectTimer: null,
     _lastError: '',
-    _te: new TextEncoder(),
-    _td: new TextDecoder(),
+    _te: typeof TextEncoder !== 'undefined' ? new TextEncoder() : null,
+    _td: typeof TextDecoder !== 'undefined' ? new TextDecoder() : null,
 
     getPlayerName() {
       const n = String(SAVE?.profile?.name || 'Chiến Binh').trim();
@@ -2889,7 +3023,7 @@
       pkt.set(proto, p); p += proto.length;
       pkt[p++] = 0x04; // MQTT 3.1.1
       pkt[p++] = 0x02; // Clean session
-      pkt[p++] = 0x00; pkt[p++] = 45; // KeepAlive 45s
+      pkt[p++] = 0x00; pkt[p++] = 60; // KeepAlive 60s
       pkt.set(cid, p);
       this._sendPacket(pkt);
     },
@@ -2899,29 +3033,25 @@
       const rem = this._encRemLen(2 + tb.length + 1);
       const pkt = new Uint8Array(1 + rem.length + 2 + tb.length + 1);
       let p = 0;
-      pkt[p++] = 0x82; // SUBSCRIBE (QoS 1 required by spec)
+      pkt[p++] = 0x82; // SUBSCRIBE
       for (const b of rem) pkt[p++] = b;
-      const pid = Math.floor(Math.random() * 60000) + 1;
-      pkt[p++] = (pid >> 8) & 0xff;
-      pkt[p++] = pid & 0xff;
+      pkt[p++] = 0x00; pkt[p++] = 0x01; // Packet ID
       pkt.set(tb, p); p += tb.length;
-      pkt[p++] = 0x00; // Requested QoS 0
+      pkt[p++] = 0x00; // QoS 0
       this._sendPacket(pkt);
     },
 
     _sendPublish(topic, obj) {
-      try {
-        const tb = this._encStr(topic);
-        const payload = this._te.encode(JSON.stringify({ ...obj, _sid: this.clientId }));
-        const rem = this._encRemLen(tb.length + payload.length);
-        const pkt = new Uint8Array(1 + rem.length + tb.length + payload.length);
-        let p = 0;
-        pkt[p++] = 0x30; // PUBLISH QoS 0
-        for (const b of rem) pkt[p++] = b;
-        pkt.set(tb, p); p += tb.length;
-        pkt.set(payload, p);
-        this._sendPacket(pkt);
-      } catch (e) {}
+      const tb = this._encStr(topic);
+      const payload = this._te.encode(JSON.stringify({ ...obj, _sid: this.clientId }));
+      const rem = this._encRemLen(tb.length + payload.length);
+      const pkt = new Uint8Array(1 + rem.length + tb.length + payload.length);
+      let p = 0;
+      pkt[p++] = 0x30; // PUBLISH QoS 0
+      for (const b of rem) pkt[p++] = b;
+      pkt.set(tb, p); p += tb.length;
+      pkt.set(payload, p);
+      this._sendPacket(pkt);
     },
 
     _onData(ab) {
@@ -2930,45 +3060,36 @@
       merged.set(this._buf, 0);
       merged.set(chunk, this._buf.length);
       this._buf = merged;
-      this._drainPackets();
-    },
 
-    _drainPackets() {
       while (this._buf.length >= 2) {
-        const type = (this._buf[0] >> 4) & 0x0f;
-        const flags = this._buf[0] & 0x0f;
-        let mult = 1, remLen = 0, pos = 1, done = false;
-        while (pos < this._buf.length) {
-          const b = this._buf[pos++];
-          remLen += (b & 127) * mult;
-          if ((b & 128) === 0) { done = true; break; }
+        const type = this._buf[0] & 0xf0;
+        let mult = 1, remLen = 0, idx = 1, done = false;
+        while (idx < this._buf.length) {
+          const byte = this._buf[idx++];
+          remLen += (byte & 127) * mult;
+          if ((byte & 128) === 0) { done = true; break; }
           mult *= 128;
-          if (pos > 5) { this._buf = new Uint8Array(0); return; }
+          if (mult > 2097152) { this._buf = new Uint8Array(0); return; }
         }
-        if (!done || this._buf.length < pos + remLen) return;
-        const body = this._buf.subarray(pos, pos + remLen);
-        this._buf = this._buf.subarray(pos + remLen);
+        if (!done || this._buf.length < idx + remLen) break;
+        const body = this._buf.slice(idx, idx + remLen);
+        this._buf = this._buf.slice(idx + remLen);
 
-        if (type === 2 && this._onConnAck) {
-          const cb = this._onConnAck;
-          this._onConnAck = null;
-          cb();
-        } else if (type === 3) {
-          // PUBLISH
+        if (type === 0x20) {
+          if (this._onConnAck) {
+            const cb = this._onConnAck;
+            this._onConnAck = null;
+            cb();
+          }
+        } else if (type === 0x30) {
           if (body.length < 2) continue;
           const tLen = (body[0] << 8) | body[1];
-          let idx = 2 + tLen;
-          if (idx > body.length) continue;
-          const topic = this._td.decode(body.subarray(2, idx));
-          const qos = (flags >> 1) & 0x03;
-          if (qos > 0) idx += 2;
-          if (idx > body.length) continue;
+          const qos = (this._buf[0] >> 1) & 0x03;
+          const topic = this._td.decode(body.slice(2, 2 + tLen));
+          const payOff = 2 + tLen + (qos > 0 ? 2 : 0);
           try {
-            const raw = this._td.decode(body.subarray(idx));
-            const msg = JSON.parse(raw);
-            if (msg && msg._sid !== this.clientId) {
-              this.handleMessage(msg, topic);
-            }
+            const msg = JSON.parse(this._td.decode(body.slice(payOff)));
+            if (msg && msg._sid !== this.clientId) this.handleMessage(msg, topic);
           } catch (e) {}
         }
       }
@@ -10437,7 +10558,7 @@
                 <span id="sfx-vol-val" style="color:#fde047;">${sfxPct}%</span>
               </div>
               <input type="range" min="0" max="100" step="5" value="${sfxPct}"
-                oninput="BB.setSfxVol(this.value)" onchange="SFX.click()"
+                oninput="BB.setSfxVol(this.value)" onchange="BB.playSfxTest()"
                 style="width:100%;accent-color:#4ade80;cursor:pointer;" />
             </div>
             <button class="comic-btn" style="width:100%;background:${SAVE.muted ? '#475569' : '#0284c7'};padding:8px;font-size:12px;" onclick="BB.toggleMute()">
@@ -10473,6 +10594,9 @@
       if (lbl) lbl.textContent = `${v}%`;
       persistSave();
     },
+    playSfxTest() {
+      SFX.click();
+    },
     openGiftcodeModal,
     redeemGiftcode,
     openAccountModal,
@@ -10491,10 +10615,14 @@
       const pEl = document.getElementById('auth-pass-input');
       if (pEl) pEl.focus();
     },
-    authLogin() {
+    async authLogin() {
+      if (AUTH_BUSY) return;
       const u = document.getElementById('auth-user-input')?.value || '';
       const p = document.getElementById('auth-pass-input')?.value || '';
-      const res = AuthSystem.login(u, p);
+      AUTH_BUSY = true;
+      renderAuthScreen('login', '', u);
+      const res = await AuthSystem.login(u, p);
+      AUTH_BUSY = false;
       if (!res.ok) {
         SFX.hit();
         renderAuthScreen('login', res.msg, u);
@@ -10503,14 +10631,24 @@
       SFX.fanfare();
       closeAuthScreen();
       this.go('home');
-      showToast(`👋 Chào mừng trở lại, ${res.user}!`);
+      const note = res.source === 'offline'
+        ? `⚠️ Đã vào "${res.user}" (chế độ Offline)`
+        : res.source === 'migrated'
+          ? `☁️ Đã đồng bộ tài khoản "${res.user}" lên Firebase Cloud!`
+          : `☁️ Chào mừng trở lại, ${res.user}!`;
+      showToast(note);
     },
-    authRegister() {
+    async authRegister() {
+      if (AUTH_BUSY) return;
       const u = document.getElementById('auth-user-input')?.value || '';
       const p = document.getElementById('auth-pass-input')?.value || '';
       const p2 = document.getElementById('auth-pass2-input')?.value || '';
-      const mig = document.getElementById('auth-migrate-chk')?.checked !== false;
-      const res = AuthSystem.register(u, p, p2, mig);
+      const migEl = document.getElementById('auth-migrate-chk');
+      const mig = !!(migEl && migEl.checked);
+      AUTH_BUSY = true;
+      renderAuthScreen('register', '', u);
+      const res = await AuthSystem.register(u, p, p2, mig);
+      AUTH_BUSY = false;
       if (!res.ok) {
         SFX.hit();
         renderAuthScreen('register', res.msg, u);
@@ -10519,32 +10657,49 @@
       SFX.fanfare();
       closeAuthScreen();
       this.go('home');
-      showToast(`🎉 Đã tạo tài khoản "${res.user}" & tự động lưu tiến độ!`);
+      showToast(`☁️ Đã tạo tài khoản Online "${res.user}" trên Firebase!`);
     },
     authGuest() {
+      if (AUTH_BUSY) return;
       SFX.click();
       CURRENT_USER = null;
       AuthSystem.setSession(null);
       SAVE = loadSave();
+      syncAudioFromSave(SAVE);
       closeAuthScreen();
       this.go('home');
-      showToast('🎮 Đang chơi Chế Độ Khách (có thể đăng nhập trong ⚙️ Cài Đặt)');
+      showToast('🎮 Đang chơi Chế Độ Khách (tách biệt hoàn toàn với tài khoản)');
     },
-    authLogout() {
+    async authLogout() {
       SFX.click();
-      AuthSystem.logout();
+      await AuthSystem.logout();
       closeModal();
       renderTopBar();
       renderAuthScreen('login');
     },
-    authChangePassword() {
+    async authChangePassword() {
       const oldP = document.getElementById('chg-old-pass')?.value || '';
       const newP = document.getElementById('chg-new-pass')?.value || '';
-      const res = AuthSystem.changePassword(oldP, newP);
+      const res = await AuthSystem.changePassword(oldP, newP);
       if (!res.ok) { SFX.hit(); showToast(`⚠️ ${res.msg}`); return; }
       SFX.fanfare();
       openAccountModal();
-      showToast('✅ Đã đổi mật khẩu thành công!');
+      showToast('☁️ Đã đổi mật khẩu & đồng bộ Firebase thành công!');
+    },
+    async syncCloudNow() {
+      if (!CURRENT_USER) { showToast('Hãy đăng nhập tài khoản trước!'); return; }
+      SFX.click();
+      showToast('⏳ Đang đồng bộ với Firebase Cloud...');
+      persistSave(true);
+      const r = await CloudDB.flushPush(false);
+      openAccountModal();
+      if (r && r.ok) {
+        SFX.fanfare();
+        showToast('☁️ Đã đồng bộ dữ liệu lên Firebase thành công!');
+      } else {
+        SFX.hit();
+        showToast('⚠️ Không thể kết nối Firebase! Kiểm tra lại mạng.');
+      }
     },
     authImportCode() {
       const inp = document.getElementById('auth-restore-input');
@@ -10708,49 +10863,92 @@
       this.openSettings();
     },
     resetSave() {
-      SafeStorage.remove(SAVE_KEY);
-      SAVE = createDefaultSave(); syncAudioFromSave(SAVE); persistSave(); closeModal(); this.go('home');
-      showToast('Đã khởi tạo lại dữ liệu mới!');
+      SAVE = createDefaultSave();
+      syncAudioFromSave(SAVE);
+      if (CURRENT_USER) {
+        SAVE.profile.name = CURRENT_USER.slice(0, 16);
+        persistSave(true);
+      } else {
+        SafeStorage.remove(SAVE_KEY);
+        persistSave();
+      }
+      closeModal();
+      this.go('home');
+      showToast('🗑️ Đã đặt lại dữ liệu về mặc định!');
     },
     closeModal
   };
 
-  // Tự động khởi động nhạc nền ngay sau thao tác chạm/click đầu tiên (tuân thủ chính sách Autoplay của trình duyệt)
+  // Tự động kích hoạt âm thanh & nhạc nền ngay khi người chơi chạm/bấm phím đầu tiên
   const unlockAudio = () => {
     SFX.init();
     if (!BGM.started) BGM.start();
     BGM.updateGain();
   };
-  window.addEventListener('pointerdown', unlockAudio, { passive: true });
-  window.addEventListener('keydown', unlockAudio, { passive: true });
+  document.addEventListener('pointerdown', unlockAudio, { once: true });
+  document.addEventListener('keydown', unlockAudio, { once: true });
 
-  window.addEventListener('pagehide', () => { if (SAVE) persistSave(); });
-  window.addEventListener('beforeunload', () => { if (SAVE) persistSave(); });
+  window.addEventListener('pagehide', () => {
+    if (SAVE) {
+      persistSave();
+      if (CURRENT_USER) CloudDB.flushPush(true);
+    }
+  });
+  window.addEventListener('beforeunload', () => {
+    if (SAVE) {
+      persistSave();
+      if (CURRENT_USER) CloudDB.flushPush(true);
+    }
+  });
 
   let _booted = false;
   function bootGame() {
     if (_booted) return;
     _booted = true;
     try {
-      const restored = AuthSystem.restoreSession();
+      let restored = false;
+      try {
+        restored = AuthSystem.restoreSession();
+      } catch (e) {
+        AuthSystem.setSession(null);
+      }
       if (!restored) SAVE = loadSave();
+      if (!SAVE) SAVE = createDefaultSave();
+      syncAudioFromSave(SAVE);
       BB.go('home');
       requestAnimationFrame(mainLoop);
       if (restored) {
         showToast(`👋 Chào mừng trở lại, ${CURRENT_USER}!`);
+        // Tự động kéo bản lưu mới nhất từ Firebase Cloud chạy ngầm
+        AuthSystem.pullSessionFromCloud().then(r => {
+          if (r && r.ok && r.updated && currentScreen !== 'battle') {
+            renderTopBar();
+            if (currentScreen === 'home') renderHome();
+            else if (currentScreen === 'collection') renderCollection();
+            else if (currentScreen === 'shop') renderShop();
+            showToast(`☁️ Đã đồng bộ dữ liệu mới nhất của "${CURRENT_USER}"!`);
+          }
+        });
       } else {
         renderAuthScreen('login');
       }
     } catch (err) {
       SafeStorage.remove(SAVE_KEY);
+      AuthSystem.setSession(null);
+      CURRENT_USER = null;
       SAVE = createDefaultSave();
+      syncAudioFromSave(SAVE);
       BB.go('home');
       requestAnimationFrame(mainLoop);
       renderAuthScreen('login');
     }
   }
-  window.onload = bootGame;
-  if (document.readyState === 'complete') bootGame();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootGame, { once: true });
+    window.addEventListener('load', bootGame, { once: true });
+  } else {
+    bootGame();
+  }
 })();
 </script>
 </body>
