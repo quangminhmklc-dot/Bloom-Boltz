@@ -10553,9 +10553,12 @@
       WSSClient.pendingRooms[this.roomCode] = roomData;
       WSSClient.connect(false);
       WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
-      // Fallback nhẹ qua Firebase chỉ khi WSS chưa kết nối
-      if (WSSClient.status !== 'connected') {
-        await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'PUT', roomData);
+      // Luôn ghi bản ghi phòng lên Firebase để 2 thiết bị khác nhau đều tìm thấy phòng
+      const putRes = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'PUT', roomData);
+      if (!putRes.ok && WSSClient.status !== 'connected') {
+        this._lastError = CloudDB.formatError(putRes.error);
+        this.status = 'idle';
+        renderOnlineModal();
       }
       this.startPolling();
     },
@@ -10575,16 +10578,23 @@
       renderOnlineModal();
 
       let room = null;
-      const wssRes = await WSSClient.requestRoom(code, 1200);
-      if (wssRes.ok && wssRes.room) {
+      WSSClient.connect(false);
+      const wssRes = await WSSClient.requestRoom(code, 900);
+      if (wssRes.ok && wssRes.room && wssRes.room.code) {
         room = wssRes.room;
       } else {
-        const r = await SocialSystem._req(`/pvp_rooms/${code}`, 'GET');
-        if (r.ok && r.data && r.data.code) room = r.data;
+        for (let attempt = 0; attempt < 2 && !room; attempt++) {
+          const r = await SocialSystem._req(`/pvp_rooms/${code}`, 'GET');
+          if (r.ok && r.data && r.data.code) {
+            room = r.data;
+            break;
+          }
+          if (attempt === 0) await new Promise(res => setTimeout(res, 350));
+        }
       }
 
       if (!room || !room.code) {
-        this._lastError = `Không tìm thấy phòng "${code}"!`;
+        this._lastError = `Không tìm thấy phòng "${code}"! Kiểm tra lại mã hoặc kết nối mạng.`;
         this.status = 'idle';
         renderOnlineModal();
         return;
@@ -10604,9 +10614,7 @@
         name: this.getPlayerName(), heroId: this.myHeroId, ready: false, deck: getActiveDeckCards(this.myHeroId)
       };
       WSSClient.send({ type: 'room_join', code, guest: guestPayload }, true);
-      if (WSSClient.status !== 'connected') {
-        await SocialSystem._req(`/pvp_rooms/${code}/guest`, 'PUT', guestPayload);
-      }
+      await SocialSystem._req(`/pvp_rooms/${code}/guest`, 'PUT', guestPayload);
       renderOnlineModal();
       this.startPolling();
     },
@@ -10618,7 +10626,7 @@
       const r = await SocialSystem._req('/pvp_rooms', 'GET');
       if (r.ok && r.data && typeof r.data === 'object') {
         const now = Date.now();
-        const openRoom = Object.values(r.data).find(rm => rm && rm.code && !rm.guest && !rm.started && (now - (rm.createdAt || 0)) < 300000);
+        const openRoom = Object.values(r.data).find(rm => rm && rm.code && !rm.guest && !rm.started && (now - (rm.createdAt || 0)) < 600000);
         if (openRoom) {
           this.joinRoom(openRoom.code);
           return;
@@ -10634,9 +10642,7 @@
         deck: getActiveDeckCards(this.myHeroId)
       };
       WSSClient.send({ type: 'room_state', code: this.roomCode, role: this.role, state }, true);
-      if (WSSClient.status !== 'connected') {
-        await SocialSystem._req(`/pvp_rooms/${this.roomCode}/${this.role}`, 'PUT', state);
-      }
+      await SocialSystem._req(`/pvp_rooms/${this.roomCode}/${this.role}`, 'PUT', state);
     },
 
     async tryHostLaunchMatch() {
@@ -10667,9 +10673,7 @@
         guestDeck
       };
       WSSClient.send({ type: 'room_start', code: this.roomCode, started }, true);
-      if (WSSClient.status !== 'connected') {
-        await SocialSystem._req(`/pvp_rooms/${this.roomCode}/started`, 'PUT', started);
-      }
+      await SocialSystem._req(`/pvp_rooms/${this.roomCode}/started`, 'PUT', started);
       this.launchOnlineBattle(started);
     },
 
@@ -10708,10 +10712,8 @@
       if (this._pollTimer) clearInterval(this._pollTimer);
       this._pollTimer = setInterval(async () => {
         if (!this.roomCode || this.status === 'idle') return;
-        // Khi WSS đã kết nối, ưu tiên snapshot real-time; chỉ fallback Firebase khi WSS ngắt
         if (WSSClient.status === 'connected') {
           WSSClient.send({ type: 'room_get', code: this.roomCode });
-          return;
         }
         const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'GET');
         if (!r.ok || !r.data) return;
