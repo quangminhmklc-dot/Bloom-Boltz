@@ -1064,13 +1064,14 @@
   const AUTH_ACCOUNTS_KEY = 'bloom_bolt_accounts_v1';
   const AUTH_SESSION_KEY = 'bloom_bolt_session_v1';
   const FIREBASE_DB_URL = 'https://bloom-bolt-633e4-default-rtdb.asia-southeast1.firebasedatabase.app';
+  const WSS_URL = (window.BB_WSS_URL || 'wss://bloom-bolt-wss.onrender.com');
   const LEGACY_SAVE_KEYS = ['bloom_bolt_v5_main', 'bloom_bolt_v4_main', 'bloom_bolt_v3_main', 'bloom_bolt_save', 'bb5_save'];
   const LEGACY_SLOT_KEYS = ['bloom_bolt_v5_slots', 'bloom_bolt_v4_slots', 'bloom_bolt_slots'];
   let SAVE = null;
   let CURRENT_USER = null;
   let AUTH_BUSY = false;
 
-  // Lớp kết nối Firebase Realtime Database qua REST API (chạy mượt mọi trình duyệt, không cần SDK ngoài)
+  // Lớp kết nối Firebase Realtime Database (CHỈ DÙNG ĐỂ LƯU TRỮ: tài khoản, hồ sơ, bạn bè, lịch sử)
   const CloudDB = {
     status: 'ready', // ready | syncing | synced | offline
     lastSyncAt: '',
@@ -1088,15 +1089,42 @@
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
       try {
-        const res = await fetch(url, { ...opts, signal: ctrl ? ctrl.signal : undefined });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        let res = await fetch(url, { ...opts, signal: ctrl ? ctrl.signal : undefined });
+        if (!res.ok && (res.status >= 500 || res.status === 429)) {
+          await new Promise(r => setTimeout(r, 400));
+          res = await fetch(url, { ...opts, signal: ctrl ? ctrl.signal : undefined });
+        }
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const body = await res.json();
+            detail = body && body.error ? `: ${body.error}` : '';
+          } catch (_) {}
+          const errCode = res.status === 401 || res.status === 403
+            ? `AUTH_RULES_${res.status}${detail}`
+            : `HTTP_${res.status}${detail}`;
+          throw new Error(errCode);
+        }
         const data = await res.json();
         return { ok: true, data };
       } catch (err) {
-        return { ok: false, error: err && err.message ? err.message : 'network_error' };
+        const msg = err && err.name === 'AbortError'
+          ? 'TIMEOUT'
+          : (err && err.message ? err.message : 'NETWORK_ERROR');
+        return { ok: false, error: msg, status: err && err.message && err.message.includes('401') ? 401 : (err && err.message && err.message.includes('403') ? 403 : 0) };
       } finally {
         if (timer) clearTimeout(timer);
       }
+    },
+    formatError(errCode) {
+      const code = String(errCode || 'NETWORK_ERROR');
+      if (code.includes('AUTH_RULES_401') || code.includes('AUTH_RULES_403')) {
+        return `Bị chặn bởi Firebase Rules (${code}). Hãy mở Rules cho .read/.write hoặc bật Auth.`;
+      }
+      if (code.includes('HTTP_404')) return `Không tìm thấy Database/URL (${code}).`;
+      if (code === 'TIMEOUT') return 'Hết thời gian chờ kết nối Firebase (TIMEOUT).';
+      if (code === 'NETWORK_ERROR') return 'Lỗi mạng/CORS/Adblock khi gọi Firebase (NETWORK_ERROR).';
+      return `Lỗi Firebase: ${code}`;
     },
     async getAccount(username) {
       return this.fetchJson(this.accountUrl(username), { method: 'GET', cache: 'no-store' });
@@ -1154,54 +1182,201 @@
     }
   };
 
-  const SafeStorage = {
-    mode: 'local',
-    mem: {},
-    init() {
-      try {
-        const t = '__bb_test__';
-        window.localStorage.setItem(t, '1');
-        window.localStorage.removeItem(t);
-        this.mode = 'local';
+  /* =========================================================================
+     1C. WSS REALTIME CLIENT (PvP, Tạo Phòng, Đồng Bộ Trận & Quyền Admin)
+     ========================================================================= */
+  const WSSClient = {
+    url: WSS_URL,
+    ws: null,
+    status: 'disconnected', // disconnected | connecting | connected
+    clientId: 'c_' + Math.random().toString(36).slice(2, 9),
+    reconnectTimer: null,
+    reconnectDelay: 1200,
+    listeners: {},
+    pendingRooms: {},
+    outbox: [],
+    lastRoomState: null,
+
+    on(event, fn) {
+      if (!this.listeners[event]) this.listeners[event] = new Set();
+      this.listeners[event].add(fn);
+    },
+    off(event, fn) {
+      if (this.listeners[event]) this.listeners[event].delete(fn);
+    },
+    emit(event, payload) {
+      const set = this.listeners[event];
+      if (!set) return;
+      set.forEach(fn => {
+        try { fn(payload); } catch (_) {}
+      });
+    },
+
+    connect(force = false) {
+      if (typeof WebSocket === 'undefined') return;
+      if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) && !force) {
         return;
-      } catch (e) {}
+      }
+      if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+      this.status = 'connecting';
       try {
-        const t = '__bb_test__';
-        window.sessionStorage.setItem(t, '1');
-        window.sessionStorage.removeItem(t);
-        this.mode = 'session';
-        return;
-      } catch (e) {}
-      this.mode = 'memory';
+        const profile = (typeof SocialSystem !== 'undefined' && SAVE) ? SocialSystem.myPublicProfile() : { uid: '000000', name: CURRENT_USER || 'Khách' };
+        const sep = this.url.includes('?') ? '&' : '?';
+        const sock = new WebSocket(`${this.url}${sep}uid=${encodeURIComponent(profile.uid)}&user=${encodeURIComponent(CURRENT_USER || 'guest')}&admin=${AdminSystem.isAdmin() ? '1' : '0'}`);
+        this.ws = sock;
+
+        sock.onopen = () => {
+          if (this.ws !== sock) return;
+          this.status = 'connected';
+          this.reconnectDelay = 1200;
+          this.sendRaw({
+            type: 'hello',
+            clientId: this.clientId,
+            username: CURRENT_USER || 'guest',
+            isAdmin: AdminSystem.isAdmin(),
+            profile
+          });
+          while (this.outbox.length) {
+            const pkt = this.outbox.shift();
+            this.sendRaw(pkt);
+          }
+          this.emit('status', this.status);
+        };
+
+        sock.onmessage = (ev) => {
+          if (this.ws !== sock) return;
+          try {
+            const msg = JSON.parse(String(ev.data || '{}'));
+            if (!msg || !msg.type) return;
+            this.handleMessage(msg);
+          } catch (_) {}
+        };
+
+        sock.onerror = () => {
+          if (this.ws !== sock) return;
+          this.status = 'disconnected';
+          this.emit('status', this.status);
+        };
+
+        sock.onclose = () => {
+          if (this.ws !== sock) return;
+          this.status = 'disconnected';
+          this.ws = null;
+          this.emit('status', this.status);
+          this.scheduleReconnect();
+        };
+      } catch (_) {
+        this.status = 'disconnected';
+        this.scheduleReconnect();
+      }
     },
-    get(k) {
-      try {
-        if (this.mode === 'local') return window.localStorage.getItem(k);
-        if (this.mode === 'session') return window.sessionStorage.getItem(k);
-      } catch (e) {}
-      return Object.prototype.hasOwnProperty.call(this.mem, k) ? this.mem[k] : null;
+
+    scheduleReconnect() {
+      if (this.reconnectTimer) return;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect(true);
+      }, this.reconnectDelay);
+      this.reconnectDelay = Math.min(10000, Math.round(this.reconnectDelay * 1.5));
     },
-    set(k, v) {
-      try {
-        if (this.mode === 'local') { window.localStorage.setItem(k, v); return { ok: true, mode: 'local' }; }
-        if (this.mode === 'session') { window.sessionStorage.setItem(k, v); return { ok: true, mode: 'session' }; }
-      } catch (e) {}
-      this.mem[k] = String(v);
-      return { ok: true, mode: 'memory' };
+
+    sendRaw(payload) {
+      const data = JSON.stringify({ ...payload, senderId: this.clientId, ts: Date.now() });
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(data);
+        return true;
+      }
+      return false;
     },
-    remove(k) {
-      try {
-        if (this.mode === 'local') window.localStorage.removeItem(k);
-        else if (this.mode === 'session') window.sessionStorage.removeItem(k);
-      } catch (e) {}
-      delete this.mem[k];
+
+    send(payload, queueIfOffline = false) {
+      const ok = this.sendRaw(payload);
+      if (!ok) {
+        if (queueIfOffline) this.outbox.push(payload);
+        this.connect(false);
+      }
+      return ok;
     },
-    modeLabel() {
-      if (this.mode === 'local') return '💾 Bộ nhớ trình duyệt (Local)';
-      if (this.mode === 'session') return '⏳ Bộ nhớ phiên tạm (Session)';
-      return '⚠️ Bộ nhớ RAM tạm (Preview/Sandbox)';
+
+    handleMessage(msg) {
+      if (msg.type === 'room_snapshot' && msg.room && msg.room.code) {
+        this.pendingRooms[msg.room.code] = msg.room;
+        this.lastRoomState = msg.room;
+        this.emit('room_snapshot', msg.room);
+      } else if (msg.type === 'room_list' && Array.isArray(msg.rooms)) {
+        msg.rooms.forEach(rm => { if (rm && rm.code) this.pendingRooms[rm.code] = rm; });
+        this.emit('room_list', msg.rooms);
+      } else if (msg.type === 'room_error') {
+        this.emit('room_error', msg);
+      } else if (msg.type === 'pvp_msg') {
+        this.emit('pvp_msg', msg);
+      } else if (msg.type === 'invite') {
+        this.emit('invite', msg.invite || msg);
+      } else if (msg.type === 'admin_broadcast') {
+        this.emit('admin_broadcast', msg);
+      } else if (msg.type === 'admin_cmd') {
+        this.emit('admin_cmd', msg);
+      } else if (msg.type === 'admin_players' && Array.isArray(msg.players)) {
+        this.emit('admin_players', msg.players);
+      }
+    },
+
+    async requestRoom(code, timeoutMs = 1400) {
+      this.connect(false);
+      this.send({ type: 'room_get', code });
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (this.pendingRooms[code]) return { ok: true, room: this.pendingRooms[code] };
+        await new Promise(r => setTimeout(r, 120));
+      }
+      return { ok: false, room: null };
     }
   };
+  const SafeStorage = (() => {
+    const mem = new Map();
+    let backend = 'memory';
+    return {
+      init() {
+        try {
+          const k = '__bb_probe__';
+          window.localStorage.setItem(k, '1');
+          window.localStorage.removeItem(k);
+          backend = 'localStorage';
+        } catch (_) {
+          backend = 'memory';
+        }
+      },
+      get(key) {
+        try {
+          if (backend === 'localStorage') {
+            const v = window.localStorage.getItem(key);
+            if (v !== null) return v;
+          }
+        } catch (_) {}
+        return mem.has(key) ? mem.get(key) : null;
+      },
+      set(key, val) {
+        const s = String(val);
+        mem.set(key, s);
+        try {
+          if (backend === 'localStorage') {
+            window.localStorage.setItem(key, s);
+            return { ok: true, mode: 'localStorage' };
+          }
+        } catch (_) {}
+        return { ok: true, mode: 'memory' };
+      },
+      remove(key) {
+        mem.delete(key);
+        try {
+          if (backend === 'localStorage') window.localStorage.removeItem(key);
+        } catch (_) {}
+      },
+      modeLabel() {
+        return backend === 'localStorage' ? '💾 Lưu trình duyệt (LocalStorage)' : '🧠 Bộ nhớ tạm (Memory)';
+      }
+    };
+  })();
   SafeStorage.init();
 
   /* =========================================================================
@@ -2862,9 +3037,9 @@
         save: JSON.parse(JSON.stringify(newSave))
       };
 
-      const putRes = await CloudDB.putAccount(uname, rec, false);
+      const putRes = await this.putAccount(uname, rec, false);
       if (!putRes.ok) {
-        return { ok: false, msg: 'Lỗi ghi dữ liệu lên Firebase! Hãy kiểm tra Rules đang để write: true.' };
+        return { ok: false, msg: `Lỗi ghi lên Firebase: ${CloudDB.formatError(putRes.error)}` };
       }
 
       this.cacheAccountLocal(rec);
@@ -3108,15 +3283,33 @@
           opts.headers = { 'Content-Type': 'application/json' };
           opts.body = JSON.stringify(body);
         }
-        const res = await fetch(`${FIREBASE_DB_URL}${path}.json`, opts);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        let res = await fetch(`${FIREBASE_DB_URL}${path}.json`, opts);
+        if (!res.ok && (res.status >= 500 || res.status === 429)) {
+          await new Promise(r => setTimeout(r, 350));
+          res = await fetch(`${FIREBASE_DB_URL}${path}.json`, opts);
+        }
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const j = await res.json();
+            detail = j && j.error ? `: ${j.error}` : '';
+          } catch (_) {}
+          const code = res.status === 401 || res.status === 403
+            ? `AUTH_RULES_${res.status}${detail}`
+            : `HTTP_${res.status}${detail}`;
+          throw new Error(code);
+        }
         const data = await res.json();
-        return { ok: true, data };
+        return { ok: true, data, error: null };
       } catch (e) {
-        return { ok: false, data: null };
+        const code = e && e.name === 'AbortError' ? 'TIMEOUT' : (e && e.message ? e.message : 'NETWORK_ERROR');
+        return { ok: false, data: null, error: code };
       } finally {
         if (timer) clearTimeout(timer);
       }
+    },
+    getAccount(username) {
+      return this.fetchJson(this.accountUrl(username), { method: 'GET', cache: 'no-store' });
     },
 
     myPublicProfile() {
@@ -3212,7 +3405,7 @@
         SFX.fanfare();
         showToast(`✅ Đã gửi lời mời kết bạn tới ${uRes.data.name} (${targetUid})!`);
       } else {
-        SFX.hit(); showToast('⚠️ Lỗi kết nối Firebase, thử lại sau!');
+        SFX.hit(); showToast(`⚠️ ${CloudDB.formatError(putRes.error)}`);
       }
     },
 
@@ -3307,7 +3500,7 @@
       SFX.click();
       const me = this.myPublicProfile();
       OnlinePvP.createRoom(OnlinePvP.hostFac || 'vt');
-      showToast('⏳ Đang tạo phòng Online để gửi lời mời...');
+      showToast('⏳ Đang tạo phòng WSS để gửi lời mời...');
       let tries = 0;
       const waitCode = setInterval(async () => {
         tries++;
@@ -3318,9 +3511,13 @@
         if (OnlinePvP.roomCode && OnlinePvP.roomCode !== '...') {
           clearInterval(waitCode);
           const invId = `pvp_${Date.now()}`;
-          await this._req(`/social/invites/${friendUid}/${invId}`, 'PUT', {
-            id: invId, type: 'pvp', fromUid: me.uid, fromName: me.name, roomCode: OnlinePvP.roomCode, ts: Date.now()
-          });
+          const invitePayload = {
+            id: invId, type: 'pvp', fromUid: me.uid, fromName: me.name,
+            targetUid: String(friendUid), roomCode: OnlinePvP.roomCode, ts: Date.now()
+          };
+          // Gửi lời mời real-time qua WSS; đồng thời ghi hộp thư lưu trữ trên Firebase
+          WSSClient.send({ type: 'invite', targetUid: String(friendUid), invite: invitePayload }, true);
+          await this._req(`/social/invites/${friendUid}/${invId}`, 'PUT', invitePayload);
           SFX.fanfare();
           showToast(`⚔️ Đã gửi lời mời PvP (${OnlinePvP.roomCode}) tới ${friendName}!`);
         }
@@ -3346,7 +3543,7 @@
         SFX.fanfare();
         this.openCoopRoom(bossId);
       } else {
-        SFX.hit(); showToast('⚠️ Không thể tạo phòng Boss Chung!');
+        SFX.hit(); showToast(`⚠️ ${CloudDB.formatError(r.error)}`);
       }
     },
 
@@ -3382,56 +3579,15 @@
       if (!this.activeCoopId || !this.activeCoop) { showToast('Hãy tạo phòng Boss Chung trước!'); return; }
       const me = this.myPublicProfile();
       const invId = `boss_${Date.now()}`;
-      const r = await this._req(`/social/invites/${friendUid}/${invId}`, 'PUT', {
-        id: invId, type: 'coop_boss', fromUid: me.uid, fromName: me.name, bossId: this.activeCoopId, bossLv: this.activeCoop.lv, ts: Date.now()
-      });
-      if (r.ok) { SFX.fanfare(); showToast(`👹 Đã mời ${friendName} đánh Boss Chung (${this.activeCoopId})!`); }
-    },
-
-    async recordCoopDamage(bossId, dmgDealt) {
-      const me = this.myPublicProfile();
-      const r = await this._req(`/social/coop_boss/${bossId}`);
-      if (!r.ok || !r.data) return null;
-      const b = r.data;
-      const newHp = Math.max(0, (Number(b.hp) || 0) - Math.max(0, Number(dmgDealt) || 0));
-      const prevDmg = Number(b.members?.[me.uid]?.dmg) || 0;
-      await Promise.all([
-        this._req(`/social/coop_boss/${bossId}/hp`, 'PUT', newHp),
-        this._req(`/social/coop_boss/${bossId}/members/${me.uid}`, 'PUT', { uid: me.uid, name: me.name, dmg: prevDmg + Math.max(0, Number(dmgDealt) || 0) })
-      ]);
-      b.hp = newHp;
-      this.activeCoop = b;
-      return b;
-    },
-
-    async claimCoopReward(bossId) {
-      const uid = this.ensureUid();
-      const r = await this._req(`/social/coop_boss/${bossId}`);
-      if (!r.ok || !r.data) return;
-      const b = r.data;
-      if ((Number(b.hp) || 0) > 0) { showToast('Boss chưa bị hạ gục!'); return; }
-      if (b.claimed && b.claimed[uid]) { showToast('Bạn đã nhận quà Boss này rồi!'); return; }
-      await this._req(`/social/coop_boss/${bossId}/claimed/${uid}`, 'PUT', true);
-      const reward = rollRandomBossChests(5, 200);
-      addXP(80);
-      persistSave();
-      renderTopBar();
-      SFX.fanfare();
-      this.activeCoop = { ...b, claimed: { ...(b.claimed || {}), [uid]: true } };
-      showBossChestsModal(`👹 QUÀ HẠ BOSS CHUNG LV.${b.lv || 1}!`, `Mã phòng: ${b.id}`, reward, false);
-    },
-
-    async acceptInvite(invId) {
-      const uid = this.ensureUid();
-      const inv = this.invites.find(x => x.id === invId);
-      if (!inv) return;
-      await this._req(`/social/invites/${uid}/${invId}`, 'DELETE');
-      await this.refreshAll(true);
-      renderTopBar();
-      if (inv.type === 'pvp' && inv.roomCode) {
-        OnlinePvP.joinRoom(inv.roomCode);
-      } else if (inv.type === 'coop_boss' && inv.bossId) {
-        this.openCoopRoom(inv.bossId);
+      const invitePayload = {
+        id: invId, type: 'coop_boss', fromUid: me.uid, fromName: me.name,
+        targetUid: String(friendUid), bossId: this.activeCoopId, bossLv: this.activeCoop.lv, ts: Date.now()
+      };
+      WSSClient.send({ type: 'invite', targetUid: String(friendUid), invite: invitePayload }, true);
+      const r = await this._req(`/social/invites/${friendUid}/${invId}`, 'PUT', invitePayload);
+      if (r.ok || WSSClient.status === 'connected') {
+        SFX.fanfare();
+        showToast(`👹 Đã mời ${friendName} đánh Boss Chung (${this.activeCoopId})!`);
       }
     },
 
@@ -3683,9 +3839,11 @@
     async sendBroadcast(msg) {
       const clean = String(msg || '').trim().slice(0, 180);
       if (!clean) return { ok: false };
-      return SocialSystem._req('/admin/broadcast', 'PUT', {
-        text: clean, by: '👑 ADMIN', ts: Date.now()
-      });
+      const payload = { text: clean, by: '👑 ADMIN', ts: Date.now() };
+      // Phát thông báo thời gian thực qua WSS; lưu bản ghi mới nhất vào Firebase
+      WSSClient.send({ type: 'admin_broadcast', ...payload }, true);
+      const r = await SocialSystem._req('/admin/broadcast', 'PUT', payload);
+      return { ok: !!(r.ok || WSSClient.status === 'connected') };
     },
 
     async loadAllPlayers() {
@@ -3709,16 +3867,40 @@
           }))
           .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       }
+      WSSClient.send({ type: 'admin_list_players' });
     },
 
     onSessionStart() {
       this.loginTs = Date.now();
       this.chatMuted = false;
+      WSSClient.connect(false);
       this.checkEnforcement();
       if (this._watchTimer) clearInterval(this._watchTimer);
       this._watchTimer = setInterval(() => {
         if (!document.hidden && SAVE) this.checkEnforcement();
-      }, 12000);
+      }, 15000);
+    },
+
+    handleRealtimeAdminCmd(msg) {
+      if (!msg || this.isAdmin()) return;
+      const target = String(msg.targetUsername || '').toLowerCase();
+      if (!CURRENT_USER || target !== String(CURRENT_USER).toLowerCase()) return;
+      if (msg.action === 'mute') {
+        this.chatMuted = !!msg.muted;
+        showToast(this.chatMuted ? '🔇 Bạn đã bị Admin cấm chat!' : '🔊 Bạn đã được Admin mở chat!');
+      } else if (msg.action === 'kick') {
+        AuthSystem.logout().then(() => {
+          closeModal();
+          renderAuthScreen('login', '👢 Bạn đã bị Admin kick khỏi máy chủ WSS!');
+        });
+      } else if (msg.action === 'ban') {
+        if (msg.banned) {
+          AuthSystem.logout().then(() => {
+            closeModal();
+            renderAuthScreen('login', `🚫 Tài khoản đã bị Admin khóa! (${msg.reason || 'Vi phạm quy định'})`);
+          });
+        }
+      }
     },
 
     async checkEnforcement() {
@@ -10242,7 +10424,7 @@
   }
 
   /* =========================================================================
-     16B. ONLINE PVP SYSTEM (FIREBASE REALTIME ROOM SYNC)
+     16B. ONLINE PVP SYSTEM (WSS REALTIME ROOM SYNC + FIREBASE FALLBACK)
      ========================================================================= */
   const OnlinePvP = {
     status: 'idle', // idle | hosting | joining | lobby | playing
@@ -10260,6 +10442,69 @@
     _pollTimer: null,
     _lastSeq: 0,
     _sendSeq: 0,
+    _bound: false,
+
+    bindWSS() {
+      if (this._bound) return;
+      this._bound = true;
+      WSSClient.on('room_snapshot', (room) => {
+        if (!room || room.code !== this.roomCode || this.status === 'idle') return;
+        this.applyRoomSnapshot(room);
+      });
+      WSSClient.on('room_error', (err) => {
+        if (this.status === 'joining' || this.status === 'hosting') {
+          this._lastError = err.message || 'Lỗi phòng WSS!';
+          this.status = 'idle';
+          renderOnlineModal();
+        }
+      });
+      WSSClient.on('pvp_msg', (msg) => {
+        if (!msg || msg.roomCode !== this.roomCode) return;
+        if (msg.senderId === WSSClient.clientId) return;
+        const seq = Number(msg.seq) || 0;
+        if (seq && seq <= this._lastSeq) return;
+        if (seq) this._lastSeq = seq;
+        if (msg.type === 'lobby_leave' && this.status === 'lobby') {
+          this.oppReady = false;
+          this.oppName = 'Đối Thủ đã rời';
+          renderOnlineModal();
+          return;
+        }
+        if (this.status === 'playing' && activeBattle && activeBattle.isOnline) {
+          this.handleRemoteMsg(msg);
+        }
+      });
+    },
+
+    applyRoomSnapshot(room) {
+      if (!room) return;
+      if (this.status === 'hosting' && room.guest) {
+        this.status = 'lobby';
+        this.oppName = room.guest.name || 'Khách';
+        this.oppHeroId = room.guest.heroId || (this.hostFac === 'vt' ? 'h_volt' : 'h_shade');
+        this.oppReady = !!room.guest.ready;
+        SFX.fanfare();
+        renderOnlineModal();
+        return;
+      }
+      if (this.status === 'lobby') {
+        const opp = this.role === 'host' ? room.guest : room.host;
+        if (opp) {
+          const changed = opp.heroId !== this.oppHeroId || !!opp.ready !== this.oppReady || opp.name !== this.oppName;
+          this.oppName = opp.name || 'Đối Thủ';
+          this.oppHeroId = opp.heroId || this.oppHeroId;
+          this.oppReady = !!opp.ready;
+          if (changed) renderOnlineModal();
+        }
+        if (room.started) {
+          this.launchOnlineBattle(room.started);
+          return;
+        }
+        if (this.role === 'host' && this.myReady && this.oppReady) {
+          this.tryHostLaunchMatch();
+        }
+      }
+    },
 
     getPlayerName() {
       return String(SAVE?.profile?.name || CURRENT_USER || 'Chiến Binh').slice(0, 16);
@@ -10273,6 +10518,7 @@
 
     cleanup() {
       if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = null; }
+      if (this.roomCode) WSSClient.send({ type: 'room_leave', code: this.roomCode, role: this.role });
       this.status = 'idle';
       this.role = null;
       this.roomCode = '';
@@ -10283,6 +10529,7 @@
     },
 
     async createRoom(fac = 'vt') {
+      this.bindWSS();
       this.cleanup();
       this.role = 'host';
       this.hostFac = fac;
@@ -10298,22 +10545,23 @@
       const roomData = {
         code: this.roomCode,
         hostFac: fac,
-        host: { name: this.getPlayerName(), heroId: this.myHeroId, ready: false },
+        host: { name: this.getPlayerName(), heroId: this.myHeroId, ready: false, deck: getActiveDeckCards(this.myHeroId) },
         guest: null,
         started: null,
         createdAt: Date.now()
       };
-      const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'PUT', roomData);
-      if (!r.ok) {
-        this._lastError = 'Không thể tạo phòng trên Firebase!';
-        this.status = 'idle';
-        renderOnlineModal();
-        return;
+      WSSClient.pendingRooms[this.roomCode] = roomData;
+      WSSClient.connect(false);
+      WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
+      // Fallback nhẹ qua Firebase chỉ khi WSS chưa kết nối
+      if (WSSClient.status !== 'connected') {
+        await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'PUT', roomData);
       }
       this.startPolling();
     },
 
     async joinRoom(rawCode) {
+      this.bindWSS();
       const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (code.length < 4) {
         this._lastError = 'Hãy nhập đúng mã phòng 6 ký tự!';
@@ -10326,14 +10574,21 @@
       this._lastError = '';
       renderOnlineModal();
 
-      const r = await SocialSystem._req(`/pvp_rooms/${code}`, 'GET');
-      if (!r.ok || !r.data || !r.data.code) {
+      let room = null;
+      const wssRes = await WSSClient.requestRoom(code, 1200);
+      if (wssRes.ok && wssRes.room) {
+        room = wssRes.room;
+      } else {
+        const r = await SocialSystem._req(`/pvp_rooms/${code}`, 'GET');
+        if (r.ok && r.data && r.data.code) room = r.data;
+      }
+
+      if (!room || !room.code) {
         this._lastError = `Không tìm thấy phòng "${code}"!`;
         this.status = 'idle';
         renderOnlineModal();
         return;
       }
-      const room = r.data;
       this.role = 'guest';
       this.hostFac = room.hostFac || 'vt';
       this.myFac = this.hostFac === 'vt' ? 'hc' : 'vt';
@@ -10345,14 +10600,21 @@
       this.oppReady = !!room.host?.ready;
       this.status = 'lobby';
 
-      await SocialSystem._req(`/pvp_rooms/${code}/guest`, 'PUT', {
-        name: this.getPlayerName(), heroId: this.myHeroId, ready: false
-      });
+      const guestPayload = {
+        name: this.getPlayerName(), heroId: this.myHeroId, ready: false, deck: getActiveDeckCards(this.myHeroId)
+      };
+      WSSClient.send({ type: 'room_join', code, guest: guestPayload }, true);
+      if (WSSClient.status !== 'connected') {
+        await SocialSystem._req(`/pvp_rooms/${code}/guest`, 'PUT', guestPayload);
+      }
       renderOnlineModal();
       this.startPolling();
     },
 
     async quickMatch(fac = 'vt') {
+      this.bindWSS();
+      WSSClient.connect(false);
+      WSSClient.send({ type: 'room_list', fac });
       const r = await SocialSystem._req('/pvp_rooms', 'GET');
       if (r.ok && r.data && typeof r.data === 'object') {
         const now = Date.now();
@@ -10367,16 +10629,24 @@
 
     async broadcastLobbyState() {
       if (!this.roomCode || !this.role) return;
-      await SocialSystem._req(`/pvp_rooms/${this.roomCode}/${this.role}`, 'PUT', {
+      const state = {
         name: this.getPlayerName(), heroId: this.myHeroId, ready: this.myReady,
         deck: getActiveDeckCards(this.myHeroId)
-      });
+      };
+      WSSClient.send({ type: 'room_state', code: this.roomCode, role: this.role, state }, true);
+      if (WSSClient.status !== 'connected') {
+        await SocialSystem._req(`/pvp_rooms/${this.roomCode}/${this.role}`, 'PUT', state);
+      }
     },
 
     async tryHostLaunchMatch() {
       if (this.role !== 'host' || !this.myReady || !this.oppReady) return;
-      const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'GET');
-      if (!r.ok || !r.data || !r.data.guest) return;
+      let room = WSSClient.pendingRooms[this.roomCode] || null;
+      if (!room || !room.guest) {
+        const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'GET');
+        if (r.ok && r.data) room = r.data;
+      }
+      if (!room || !room.guest) return;
       const shuffle = arr => {
         const a = [...arr];
         for (let i = a.length - 1; i > 0; i--) {
@@ -10386,17 +10656,20 @@
         return a;
       };
       const hostDeck = shuffle(getActiveDeckCards(this.myHeroId));
-      const guestDeck = shuffle(Array.isArray(r.data.guest.deck) && r.data.guest.deck.length >= 20 ? r.data.guest.deck : getActiveDeckCards(r.data.guest.heroId));
+      const guestDeck = shuffle(Array.isArray(room.guest.deck) && room.guest.deck.length >= 20 ? room.guest.deck : getActiveDeckCards(room.guest.heroId));
       const started = {
         seed: Math.floor(Math.random() * 0x7fffffff) + 1,
         hostHeroId: this.myHeroId,
-        guestHeroId: r.data.guest.heroId,
+        guestHeroId: room.guest.heroId,
         hostName: this.getPlayerName(),
-        guestName: r.data.guest.name || 'Khách',
+        guestName: room.guest.name || 'Khách',
         hostDeck,
         guestDeck
       };
-      await SocialSystem._req(`/pvp_rooms/${this.roomCode}/started`, 'PUT', started);
+      WSSClient.send({ type: 'room_start', code: this.roomCode, started }, true);
+      if (WSSClient.status !== 'connected') {
+        await SocialSystem._req(`/pvp_rooms/${this.roomCode}/started`, 'PUT', started);
+      }
       this.launchOnlineBattle(started);
     },
 
@@ -10423,47 +10696,27 @@
     async send(msg) {
       if (!this.roomCode || !this.role) return;
       this._sendSeq++;
-      const outPath = `/pvp_rooms/${this.roomCode}/msgs_${this.role}/${this._sendSeq}`;
-      await SocialSystem._req(outPath, 'PUT', { seq: this._sendSeq, ...msg, ts: Date.now() });
+      const pkt = { type: 'pvp_msg', roomCode: this.roomCode, role: this.role, seq: this._sendSeq, ...msg };
+      const sentWSS = WSSClient.send(pkt, true);
+      if (!sentWSS || WSSClient.status !== 'connected') {
+        const outPath = `/pvp_rooms/${this.roomCode}/msgs_${this.role}/${this._sendSeq}`;
+        await SocialSystem._req(outPath, 'PUT', { seq: this._sendSeq, ...msg, ts: Date.now() });
+      }
     },
 
     startPolling() {
       if (this._pollTimer) clearInterval(this._pollTimer);
       this._pollTimer = setInterval(async () => {
         if (!this.roomCode || this.status === 'idle') return;
+        // Khi WSS đã kết nối, ưu tiên snapshot real-time; chỉ fallback Firebase khi WSS ngắt
+        if (WSSClient.status === 'connected') {
+          WSSClient.send({ type: 'room_get', code: this.roomCode });
+          return;
+        }
         const r = await SocialSystem._req(`/pvp_rooms/${this.roomCode}`, 'GET');
         if (!r.ok || !r.data) return;
         const room = r.data;
-
-        if (this.status === 'hosting' && room.guest) {
-          this.status = 'lobby';
-          this.oppName = room.guest.name || 'Khách';
-          this.oppHeroId = room.guest.heroId || (this.hostFac === 'vt' ? 'h_volt' : 'h_shade');
-          this.oppReady = !!room.guest.ready;
-          SFX.fanfare();
-          renderOnlineModal();
-          return;
-        }
-
-        if (this.status === 'lobby') {
-          const opp = this.role === 'host' ? room.guest : room.host;
-          if (opp) {
-            const changed = opp.heroId !== this.oppHeroId || !!opp.ready !== this.oppReady || opp.name !== this.oppName;
-            this.oppName = opp.name || 'Đối Thủ';
-            this.oppHeroId = opp.heroId || this.oppHeroId;
-            this.oppReady = !!opp.ready;
-            if (changed) renderOnlineModal();
-          }
-          if (room.started) {
-            this.launchOnlineBattle(room.started);
-            return;
-          }
-          if (this.role === 'host' && this.myReady && this.oppReady) {
-            this.tryHostLaunchMatch();
-          }
-          return;
-        }
-
+        this.applyRoomSnapshot(room);
         if (this.status === 'playing' && activeBattle && activeBattle.isOnline) {
           const oppRole = this.role === 'host' ? 'guest' : 'host';
           const msgs = room[`msgs_${oppRole}`] || {};
@@ -10473,7 +10726,7 @@
             this.handleRemoteMsg(msgs[k]);
           }
         }
-      }, 1000);
+      }, 1400);
     },
 
     handleRemoteMsg(msg) {
@@ -11491,9 +11744,36 @@
     },
     async adminKick(username) {
       SFX.click();
-      const r = await AdminSystem.setFlags(username, { kickTs: Date.now() });
-      if (r.ok) showToast(`👢 Đã gửi lệnh Kick tới "${username}"!`);
-      else showToast('⚠️ Lỗi kết nối Firebase!');
+      const ts = Date.now();
+      WSSClient.send({ type: 'admin_cmd', action: 'kick', targetUsername: username, ts }, true);
+      const r = await AdminSystem.setFlags(username, { kickTs: ts });
+      if (r.ok || WSSClient.status === 'connected') showToast(`👢 Đã gửi lệnh Kick tới "${username}" (WSS)!`);
+      else showToast(`⚠️ ${CloudDB.formatError(r.error)}`);
+    },
+    async adminToggleBan(username) {
+      SFX.click();
+      const k = CloudDB.keyOf(username);
+      const cur = AdminSystem.flagsMap[k] || {};
+      const nextBan = !cur.banned;
+      const reason = nextBan ? 'Bị khóa bởi Admin' : '';
+      WSSClient.send({ type: 'admin_cmd', action: 'ban', targetUsername: username, banned: nextBan, reason }, true);
+      const r = await AdminSystem.setFlags(username, { banned: nextBan, banReason: reason });
+      if (r.ok || WSSClient.status === 'connected') {
+        renderAdminModal();
+        showToast(nextBan ? `🚫 Đã Ban tài khoản "${username}"!` : `✅ Đã gỡ Ban cho "${username}"!`);
+      } else showToast('⚠️ Lỗi lưu cờ Ban trên Firebase!');
+    },
+    async adminToggleMute(username) {
+      SFX.click();
+      const k = CloudDB.keyOf(username);
+      const cur = AdminSystem.flagsMap[k] || {};
+      const nextMute = !cur.chatMuted;
+      WSSClient.send({ type: 'admin_cmd', action: 'mute', targetUsername: username, muted: nextMute }, true);
+      const r = await AdminSystem.setFlags(username, { chatMuted: nextMute });
+      if (r.ok || WSSClient.status === 'connected') {
+        renderAdminModal();
+        showToast(nextMute ? `🔇 Đã cấm chat "${username}"!` : `🔊 Đã mở chat cho "${username}"!`);
+      } else showToast('⚠️ Lỗi lưu cờ Mute trên Firebase!');
     },
     async adminToggleBan(username) {
       SFX.click();
@@ -11776,26 +12056,52 @@
   });
 
   let _booted = false;
+  function showBootError(err) {
+    const slot = document.getElementById('screen-slot') || document.getElementById('app');
+    if (!slot) return;
+    const msg = err && (err.stack || err.message) ? String(err.message || err) : 'Lỗi không xác định';
+    slot.innerHTML = `
+      <div style="padding:18px;text-align:center;color:#fecaca;background:#450a0a;border:3px solid #ef4444;border-radius:14px;margin:16px;">
+        <div style="font-weight:900;font-size:15px;margin-bottom:6px;">⚠️ Lỗi khởi chạy</div>
+        <div style="font-size:12px;word-break:break-word;">${msg.replace(/</g, '&lt;')}</div>
+      </div>
+    `;
+  }
   function bootGame() {
     if (_booted) return;
     _booted = true;
     try {
-      let restored = false;
-      try {
-        restored = AuthSystem.restoreSession();
-      } catch (e) {
-        AuthSystem.setSession(null);
+      const restored = AuthSystem.restoreSession();
+      if (!restored) {
+        SAVE = loadSave();
+        syncAudioFromSave(SAVE);
       }
-      if (!restored) SAVE = loadSave();
-      if (!SAVE) SAVE = createDefaultSave();
-      syncAudioFromSave(SAVE);
+      WSSClient.connect(false);
+      WSSClient.on('invite', (inv) => {
+        if (!inv || !inv.id || !SAVE) return;
+        const uid = SocialSystem.ensureUid();
+        if (inv.targetUid && String(inv.targetUid) !== String(uid)) return;
+        if (!SocialSystem.invites.some(x => x.id === inv.id)) {
+          SocialSystem.invites.unshift(inv);
+          if (currentScreen !== 'battle') renderTopBar();
+          showToast(inv.type === 'coop_boss' ? `👹 ${inv.fromName} mời đánh Boss Chung!` : `⚔️ ${inv.fromName} mời khiêu chiến PvP!`);
+        }
+      });
+      WSSClient.on('admin_broadcast', (br) => {
+        if (!br || !br.text || !br.ts) return;
+        if (br.ts > AdminSystem.lastBroadcastTs) {
+          AdminSystem.lastBroadcastTs = br.ts;
+          SFX.fanfare();
+          showToast(`📢 ADMIN: ${br.text}`);
+        }
+      });
+      WSSClient.on('admin_cmd', (cmd) => AdminSystem.handleRealtimeAdminCmd(cmd));
       SocialSystem.init();
       AdminSystem.onSessionStart();
       BB.go('home');
       requestAnimationFrame(mainLoop);
       if (restored) {
         showToast(`👋 Chào mừng trở lại, ${CURRENT_USER}!`);
-        // Tự động kéo bản lưu mới nhất từ Firebase Cloud chạy ngầm
         AuthSystem.pullSessionFromCloud().then(r => {
           if (r && r.ok && r.updated && currentScreen !== 'battle') {
             renderTopBar();
@@ -11814,9 +12120,13 @@
       CURRENT_USER = null;
       SAVE = createDefaultSave();
       syncAudioFromSave(SAVE);
-      BB.go('home');
-      requestAnimationFrame(mainLoop);
-      renderAuthScreen('login');
+      try {
+        BB.go('home');
+        requestAnimationFrame(mainLoop);
+        renderAuthScreen('login');
+      } catch (_) {
+        showBootError(err);
+      }
     }
   }
   if (document.readyState === 'loading') {
