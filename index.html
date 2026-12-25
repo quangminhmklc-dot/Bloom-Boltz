@@ -1189,13 +1189,10 @@
     url: WSS_URL,
     ws: null,
     status: 'disconnected', // disconnected | connecting | connected
-    relayMode: 'wss', // 'wss' | 'firebase_relay'
+    relayMode: 'wss',
     clientId: 'c_' + Math.random().toString(36).slice(2, 9),
     reconnectTimer: null,
     heartbeatTimer: null,
-    relayTimer: null,
-    relayRooms: {},
-    relayLastMsgTs: 0,
     reconnectDelay: 1200,
     listeners: {},
     pendingRooms: {},
@@ -1223,41 +1220,6 @@
       return true;
     },
 
-    enableFirebaseRelayFallback() {
-      if (this.status === 'connected') return;
-      this.relayMode = 'firebase_relay';
-      this.emit('status', 'fallback');
-      if (this.relayTimer) return;
-      this.relayTimer = setInterval(() => this.pollFirebaseRelay(), 1400);
-      this.pollFirebaseRelay();
-    },
-
-    async pollFirebaseRelay() {
-      if (this.status === 'connected' || document.hidden) return;
-      const activeCode = (typeof OnlinePvP !== 'undefined' && OnlinePvP.roomCode) ? OnlinePvP.roomCode : '';
-      const paths = [SocialSystem._req('/wss_relay/signals', 'GET')];
-      if (activeCode) paths.push(SocialSystem._req(`/wss_relay/rooms/${activeCode}`, 'GET'));
-      const [sigRes, roomRes] = await Promise.all(paths);
-
-      if (roomRes && roomRes.ok && roomRes.data && roomRes.data.code) {
-        this.handleMessage({ type: 'room_snapshot', room: roomRes.data });
-      }
-      if (sigRes && sigRes.ok && sigRes.data && typeof sigRes.data === 'object') {
-        const items = Object.values(sigRes.data)
-          .filter(x => x && x.ts && x.ts > this.relayLastMsgTs)
-          .sort((a, b) => a.ts - b.ts);
-        for (const pkt of items) {
-          this.relayLastMsgTs = Math.max(this.relayLastMsgTs, pkt.ts);
-          if (pkt.senderId === this.clientId) continue;
-          if (pkt.type === 'pvp_msg' && activeCode && pkt.roomCode === activeCode) {
-            this.handleMessage(pkt);
-          } else if (pkt.type === 'invite' || pkt.type === 'admin_broadcast' || pkt.type === 'admin_cmd') {
-            this.handleMessage(pkt);
-          }
-        }
-      }
-    },
-
     on(event, fn) {
       if (!this.listeners[event]) this.listeners[event] = new Set();
       this.listeners[event].add(fn);
@@ -1276,7 +1238,8 @@
     connect(force = false) {
       const targetUrl = this.getUrl();
       if (typeof WebSocket === 'undefined' || !targetUrl) {
-        this.enableFirebaseRelayFallback();
+        this.status = 'disconnected';
+        this.emit('status', this.status);
         return;
       }
       if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) && !force) {
@@ -1329,7 +1292,6 @@
           if (this.ws !== sock) return;
           this.status = 'disconnected';
           this.emit('status', this.status);
-          this.enableFirebaseRelayFallback();
         };
 
         sock.onclose = () => {
@@ -1338,13 +1300,11 @@
           this.status = 'disconnected';
           this.ws = null;
           this.emit('status', this.status);
-          this.enableFirebaseRelayFallback();
           this.scheduleReconnect();
         };
       } catch (_) {
         this.status = 'disconnected';
         this.emit('status', this.status);
-        this.enableFirebaseRelayFallback();
         this.scheduleReconnect();
       }
     },
@@ -1372,53 +1332,10 @@
       const ok = this.sendRaw(pkt);
       if (!ok) {
         if (queueIfOffline) this.outbox.push(pkt);
-        this.enableFirebaseRelayFallback();
-        this.sendViaFirebaseRelay(pkt);
         this.connect(false);
+        return false;
       }
       return true;
-    },
-
-    async sendViaFirebaseRelay(pkt) {
-      if (!pkt || !pkt.type) return;
-      if (pkt.type === 'room_create' && pkt.code && pkt.room) {
-        this.pendingRooms[pkt.code] = pkt.room;
-        await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', pkt.room);
-      } else if (pkt.type === 'room_get' && pkt.code) {
-        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
-        if (r.ok && r.data && r.data.code) this.handleMessage({ type: 'room_snapshot', room: r.data });
-      } else if (pkt.type === 'room_join' && pkt.code) {
-        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
-        if (r.ok && r.data && r.data.code) {
-          const next = { ...r.data, guest: pkt.guest || null };
-          this.pendingRooms[pkt.code] = next;
-          await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', next);
-          this.handleMessage({ type: 'room_snapshot', room: next });
-        }
-      } else if (pkt.type === 'room_state' && pkt.code) {
-        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
-        if (r.ok && r.data && r.data.code) {
-          const next = { ...r.data };
-          if (pkt.role === 'host') next.host = pkt.state;
-          else if (pkt.role === 'guest') next.guest = pkt.state;
-          this.pendingRooms[pkt.code] = next;
-          await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', next);
-          this.handleMessage({ type: 'room_snapshot', room: next });
-        }
-      } else if (pkt.type === 'room_start' && pkt.code) {
-        const r = await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'GET');
-        if (r.ok && r.data && r.data.code) {
-          const next = { ...r.data, started: pkt.started || null };
-          this.pendingRooms[pkt.code] = next;
-          await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'PUT', next);
-          this.handleMessage({ type: 'room_snapshot', room: next });
-        }
-      } else if (pkt.type === 'room_leave' && pkt.code) {
-        await SocialSystem._req(`/wss_relay/rooms/${pkt.code}`, 'DELETE');
-      } else if (['pvp_msg', 'invite', 'admin_broadcast', 'admin_cmd'].includes(pkt.type)) {
-        const id = `s_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        await SocialSystem._req(`/wss_relay/signals/${id}`, 'PUT', pkt);
-      }
     },
 
     handleMessage(msg) {
@@ -1444,19 +1361,13 @@
       }
     },
 
-    async requestRoom(code, timeoutMs = 1400) {
+    async requestRoom(code, timeoutMs = 2000) {
       const cleanCode = String(code || '').trim().toUpperCase();
       this.connect(false);
-      // Kiểm tra ngay trên Firebase Relay để 2 máy ở xa tìm thấy phòng tức thì
-      const fbRes = await SocialSystem._req(`/wss_relay/rooms/${cleanCode}`, 'GET');
-      if (fbRes && fbRes.ok && fbRes.data && fbRes.data.code) {
-        this.pendingRooms[cleanCode] = fbRes.data;
-        return { ok: true, room: fbRes.data, error: null };
-      }
       if (this.pendingRooms[cleanCode]) {
         return { ok: true, room: this.pendingRooms[cleanCode], error: null };
       }
-      this.send({ type: 'room_get', code: cleanCode });
+      this.send({ type: 'room_get', code: cleanCode }, true);
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
         if (this.pendingRooms[cleanCode]) {
@@ -1464,12 +1375,11 @@
         }
         await new Promise(r => setTimeout(r, 120));
       }
-      const fbRetry = await SocialSystem._req(`/wss_relay/rooms/${cleanCode}`, 'GET');
-      if (fbRetry && fbRetry.ok && fbRetry.data && fbRetry.data.code) {
-        this.pendingRooms[cleanCode] = fbRetry.data;
-        return { ok: true, room: fbRetry.data, error: null };
-      }
-      return { ok: false, room: null, error: fbRetry?.error || fbRes?.error || null };
+      return {
+        ok: false,
+        room: null,
+        error: this.status === 'connected' ? null : 'WSS_DISCONNECTED'
+      };
     }
   };
   const SafeStorage = (() => {
@@ -3067,17 +2977,6 @@
       const localAccs = this.loadAccounts();
       const localRec = localAccs[key] || null;
 
-      // Kiểm tra cờ khóa tài khoản (Ban) từ Firebase có giới hạn thời gian để không treo nút
-      if (key !== 'admin') {
-        const flagRes = await Promise.race([
-          AdminSystem.getFlags(uname),
-          new Promise(r => setTimeout(() => r({ ok: false, error: 'TIMEOUT' }), 2500))
-        ]);
-        if (flagRes && flagRes.ok && flagRes.data && flagRes.data.banned) {
-          return { ok: false, msg: `🚫 Tài khoản đã bị Admin khóa! (${flagRes.data.banReason || 'Vi phạm quy định'})` };
-        }
-      }
-
       // Ưu tiên kiểm tra tài khoản trên Firebase Cloud (giới hạn 4.5s để tránh kẹt vô hạn)
       const cloudRes = await Promise.race([
         CloudDB.getAccount(uname),
@@ -4029,24 +3928,20 @@
 
     async getFlags(username) {
       const k = CloudDB.keyOf(username);
-      return SocialSystem._req(`/admin/flags/${k}`, 'GET');
+      return { ok: true, data: this.flagsMap[k] || {} };
     },
 
     async setFlags(username, patch) {
       const k = CloudDB.keyOf(username);
-      const cur = (await this.getFlags(username)).data || {};
+      const cur = this.flagsMap[k] || {};
       const next = { ...cur, ...patch, updatedAt: Date.now() };
-      const r = await SocialSystem._req(`/admin/flags/${k}`, 'PUT', next);
-      if (r.ok) this.flagsMap[k] = next;
-      return r;
+      this.flagsMap[k] = next;
+      return { ok: true, data: next };
     },
 
     async sendGift(username, giftObj) {
-      const k = CloudDB.keyOf(username);
-      const gid = `g_${Date.now()}_${Math.floor(Math.random() * 999)}`;
-      return SocialSystem._req(`/admin/gifts/${k}/${gid}`, 'PUT', {
-        id: gid, ...giftObj, ts: Date.now()
-      });
+      const sent = WSSClient.send({ type: 'admin_gift', targetUsername: username, gift: giftObj, ts: Date.now() }, true);
+      return { ok: !!(sent || WSSClient.status === 'connected') };
     },
 
     async sendBroadcast(msg) {
@@ -4059,36 +3954,15 @@
     },
 
     async loadAllPlayers() {
-      // Chỉ lấy danh sách tài khoản lưu trữ từ Firebase; cờ Kick/Ban/Mute realtime đi qua WSS
-      const accRes = await SocialSystem._req('/accounts', 'GET');
-      this.flagsMap = {};
-      if (accRes.ok && accRes.data && typeof accRes.data === 'object') {
-        this.players = Object.entries(accRes.data)
-          .filter(([, v]) => v && v.username)
-          .map(([k, v]) => ({
-            key: k,
-            username: v.username,
-            uid: v.save?.uid || '------',
-            level: v.save?.level || 1,
-            gems: v.save?.gems || 0,
-            sparks: v.save?.sparks || 0,
-            heroes: (v.save?.unlockedHeroes || []).length,
-            updatedAt: v.updatedAt || 0
-          }))
-          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      }
+      // Danh sách người chơi online & cờ quản trị đi qua WSS, không đọc Firebase cho quyền Admin
       WSSClient.send({ type: 'admin_list_players' });
+      return { ok: true };
     },
 
     onSessionStart() {
       this.loginTs = Date.now();
       this.chatMuted = false;
       WSSClient.connect(false);
-      this.checkEnforcement();
-      if (this._watchTimer) clearInterval(this._watchTimer);
-      this._watchTimer = setInterval(() => {
-        if (!document.hidden && SAVE) this.checkEnforcement();
-      }, 15000);
     },
 
     handleRealtimeAdminCmd(msg) {
@@ -4114,45 +3988,8 @@
     },
 
     async checkEnforcement() {
-      // Quyền Admin (Kick/Ban/Mute/Broadcast) chạy qua WSS; Firebase chỉ kiểm tra quà tặng lưu trữ
-      if (!CURRENT_USER || this.isAdmin()) return;
-      const k = CloudDB.keyOf(CURRENT_USER);
-
-      // Kiểm tra hộp thư quà tặng từ Admin
-      const gRes = await SocialSystem._req(`/admin/gifts/${k}`, 'GET');
-      if (gRes.ok && gRes.data && typeof gRes.data === 'object') {
-        const items = Object.values(gRes.data).filter(Boolean);
-        if (items.length > 0) {
-          let totGems = 0, totSparks = 0, totPacks = 0, unlockedH = false;
-          const gotCards = [];
-          items.forEach(g => {
-            if (g.gems) { SAVE.gems += Number(g.gems) || 0; totGems += Number(g.gems) || 0; }
-            if (g.sparks) { SAVE.sparks += Number(g.sparks) || 0; totSparks += Number(g.sparks) || 0; }
-            if (g.freePacks) { SAVE.freePacks += Number(g.freePacks) || 0; totPacks += Number(g.freePacks) || 0; }
-            if (g.unlockAllHeroes) {
-              HEROES.forEach(h => { if (!SAVE.unlockedHeroes.includes(h.id)) SAVE.unlockedHeroes.push(h.id); });
-              ensureHeroDecks(SAVE);
-              unlockedH = true;
-            }
-            if (g.cardId && CARD_MAP[g.cardId]) {
-              const qty = Math.max(1, Number(g.cardQty) || 1);
-              SAVE.collection[g.cardId] = (SAVE.collection[g.cardId] || 0) + qty;
-              gotCards.push(`${CARD_MAP[g.cardId].name} x${qty}`);
-            }
-          });
-          await SocialSystem._req(`/admin/gifts/${k}`, 'DELETE');
-          persistSave(true);
-          renderTopBar();
-          SFX.fanfare();
-          const parts = [];
-          if (totGems) parts.push(`+${totGems.toLocaleString()} 💎`);
-          if (totSparks) parts.push(`+${totSparks.toLocaleString()} ✨`);
-          if (totPacks) parts.push(`+${totPacks} 🎁`);
-          if (unlockedH) parts.push('🦸 Full Tướng');
-          if (gotCards.length) parts.push(`🃏 ${gotCards.join(', ')}`);
-          showToast(`👑 Quà từ Admin: ${parts.join(' • ')}!`);
-        }
-      }
+      // Đã gỡ hoàn toàn Firebase khỏi quyền Admin — mọi lệnh Kick/Ban/Mute/Quà đi qua WSS
+      return;
     }
   };
 
@@ -10731,14 +10568,9 @@
       };
       WSSClient.pendingRooms[this.roomCode] = roomData;
       WSSClient.connect(false);
-      // Luôn lưu phòng lên Firebase Relay ngay để máy khác nhập mã tìm thấy được
-      const fbCreate = await SocialSystem._req(`/wss_relay/rooms/${this.roomCode}`, 'PUT', roomData);
-      const sent = WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
-      if (!fbCreate.ok && WSSClient.status !== 'connected' && !sent) {
-        this._lastError = CloudDB.formatError(fbCreate.error || 'NETWORK_ERROR');
-        this.status = 'idle';
-        renderOnlineModal();
-        return;
+      WSSClient.send({ type: 'room_create', code: this.roomCode, room: roomData }, true);
+      if (WSSClient.status !== 'connected') {
+        this._lastError = 'Chưa kết nối được Relay WSS! Hãy kiểm tra server WSS trong Cài Đặt.';
       }
       this.startPolling();
     },
@@ -10759,15 +10591,15 @@
 
       let room = null;
       WSSClient.connect(false);
-      const wssRes = await WSSClient.requestRoom(code, 1800);
+      const wssRes = await WSSClient.requestRoom(code, 2200);
       if (wssRes.ok && wssRes.room && wssRes.room.code) {
         room = wssRes.room;
       }
 
       if (!room || !room.code) {
-        this._lastError = wssRes.error
-          ? `Lỗi kết nối phòng "${code}": ${CloudDB.formatError(wssRes.error)}`
-          : `Không tìm thấy phòng "${code}"! Kiểm tra lại mã hoặc chờ chủ phòng tạo xong.`;
+        this._lastError = wssRes.error === 'WSS_DISCONNECTED'
+          ? 'Mất kết nối Relay WSS! Hãy kiểm tra server WSS trong ⚙️ Cài Đặt.'
+          : `Không tìm thấy phòng "${code}" trên Relay WSS!`;
         this.status = 'idle';
         renderOnlineModal();
         return;
@@ -10788,7 +10620,6 @@
       };
       const updatedRoom = { ...room, guest: guestPayload };
       WSSClient.pendingRooms[code] = updatedRoom;
-      await SocialSystem._req(`/wss_relay/rooms/${code}`, 'PUT', updatedRoom);
       WSSClient.send({ type: 'room_join', code, guest: guestPayload }, true);
       renderOnlineModal();
       this.startPolling();
@@ -10797,16 +10628,7 @@
     async quickMatch(fac = 'vt') {
       this.bindWSS();
       WSSClient.connect(false);
-      WSSClient.send({ type: 'room_list', fac });
-      const r = await SocialSystem._req('/wss_relay/rooms', 'GET');
-      if (r.ok && r.data && typeof r.data === 'object') {
-        const now = Date.now();
-        const openRoom = Object.values(r.data).find(rm => rm && rm.code && !rm.guest && !rm.started && (now - (rm.createdAt || 0)) < 600000);
-        if (openRoom) {
-          this.joinRoom(openRoom.code);
-          return;
-        }
-      }
+      WSSClient.send({ type: 'room_list', fac }, true);
       this.createRoom(fac);
     },
 
@@ -10879,13 +10701,10 @@
 
     startPolling() {
       if (this._pollTimer) clearInterval(this._pollTimer);
-      this._pollTimer = setInterval(async () => {
+      this._pollTimer = setInterval(() => {
         if (!this.roomCode || this.status === 'idle') return;
         if (WSSClient.status === 'connected') {
           WSSClient.send({ type: 'room_get', code: this.roomCode });
-        } else {
-          const r = await SocialSystem._req(`/wss_relay/rooms/${this.roomCode}`, 'GET');
-          if (r.ok && r.data && r.data.code) this.applyRoomSnapshot(r.data);
         }
       }, 1500);
     },
@@ -10933,15 +10752,12 @@
   function renderOnlineModal() {
     const st = OnlinePvP.status;
     const wssState = WSSClient.status;
-    const isFallback = wssState !== 'connected' && WSSClient.relayMode === 'firebase_relay';
-    const wssColor = wssState === 'connected' ? '#4ade80' : isFallback ? '#38bdf8' : wssState === 'connecting' ? '#fde047' : '#f87171';
+    const wssColor = wssState === 'connected' ? '#4ade80' : wssState === 'connecting' ? '#fde047' : '#f87171';
     const wssText = wssState === 'connected'
       ? '🟢 Relay WSS: Đã kết nối'
-      : isFallback
-        ? '🔵 Dự phòng Online (Firebase Relay): Sẵn sàng'
-        : wssState === 'connecting'
-          ? '🟡 Relay WSS: Đang nối...'
-          : '🔴 Relay WSS: Mất kết nối';
+      : wssState === 'connecting'
+        ? '🟡 Relay WSS: Đang nối...'
+        : '🔴 Relay WSS: Mất kết nối';
     if (st === 'hosting' || st === 'joining') {
       openModal(`
         <div style="text-align:center;">
